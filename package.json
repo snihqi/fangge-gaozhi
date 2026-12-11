@@ -1,0 +1,389 @@
+{
+  "name": "fangge-gaozhi",
+  "displayName": "方格稿纸",
+  "description": "在方格稿纸（400 字/页，20×20）上直接写作的 VS Code 扩展。竖排/横排、中文标点禁则（避头尾）、首行缩进两格、字数与页数统计、原稿树管理、排版 HTML 导出。",
+  "version": "1.0.0",
+  "publisher": "yxl",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "小说",
+    "写作",
+    "稿纸",
+    "竖排",
+    "原稿",
+    "writing",
+    "novel",
+    "manuscript",
+    "vertical-text",
+    "chinese"
+  ],
+  "icon": "assets/icon.png",
+  "activationEvents": [
+    "workspaceContains:.gaozhi.json"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "customEditors": [
+      {
+        "viewType": "gaozhi.editor",
+        "displayName": "方格稿纸",
+        "selector": [
+          {
+            "filenamePattern": "*.{txt,md}"
+          }
+        ],
+        "priority": "option"
+      }
+    ],
+    "commands": [
+      {
+        "command": "gaozhi.enableFolder",
+        "title": "将此文件夹启用为写作项目",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.disableFolder",
+        "title": "取消写作项目设置",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.releaseMarkdown",
+        "title": "把 .md 标签页交回普通编辑器",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.openAs方格稿纸",
+        "title": "用稿纸编辑器打开",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.exportHtml",
+        "title": "将当前稿件导出为排版 HTML / PDF 打印用文件",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.exportCombinedHtml",
+        "title": "合并原稿树全部内容并导出排版 HTML / PDF",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.restoreBackup",
+        "title": "从自动备份恢复原稿",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.applyBackupInDiff",
+        "title": "用差异视图中的备份替换原稿",
+        "icon": "$(discard)",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.moveFileUp",
+        "title": "上移稿件顺序",
+        "icon": "$(arrow-up)",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.moveFileDown",
+        "title": "下移稿件顺序",
+        "icon": "$(arrow-down)",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.refreshTree",
+        "title": "刷新原稿树",
+        "icon": "$(refresh)",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.toggleQuotes",
+        "title": "引号互转（西式 ⇄ 直角）",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.toggleBlankLines",
+        "title": "段间空行（添加 / 清除）",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.toggleIndent",
+        "title": "首行缩进（添加 / 清除）",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.toggleZen",
+        "title": "无干扰写作（进入 / 退出禅模式）",
+        "category": "方格稿纸 Gaozhi"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "gaozhi-sheet-sidebar",
+          "title": "稿纸 (方格稿纸)",
+          "icon": "assets/sidebar-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "gaozhi-sheet-sidebar": [
+        {
+          "id": "gaozhi.manuscriptTree",
+          "name": "原稿树 (Manuscripts)",
+          "when": "gaozhi.isFolderEnabled"
+        },
+        {
+          "id": "gaozhi.welcomeView",
+          "name": "稿纸模式设置",
+          "when": "!gaozhi.isFolderEnabled"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "gaozhi.welcomeView",
+        "contents": "当前文件夹未启用稿纸模式（不影响其他项目）。\n[将此文件夹设为写作项目](command:gaozhi.enableFolder)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "gaozhi.refreshTree",
+          "when": "view == gaozhi.manuscriptTree",
+          "group": "navigation@1"
+        },
+        {
+          "command": "gaozhi.exportCombinedHtml",
+          "when": "view == gaozhi.manuscriptTree",
+          "group": "navigation@2"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "gaozhi.moveFileUp",
+          "when": "view == gaozhi.manuscriptTree && viewItem == manuscriptFile",
+          "group": "inline@1"
+        },
+        {
+          "command": "gaozhi.moveFileDown",
+          "when": "view == gaozhi.manuscriptTree && viewItem == manuscriptFile",
+          "group": "inline@2"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "gaozhi.applyBackupInDiff",
+          "when": "gaozhi.backupDiffActive",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "gaozhi.applyBackupInDiff",
+          "when": "gaozhi.backupDiffActive"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "方格稿纸 (稿纸编辑器)",
+      "properties": {
+        "gaozhi.enabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "window",
+          "description": "是否在此工作区启用稿纸模式"
+        },
+        "gaozhi.writingMode": {
+          "type": "string",
+          "enum": [
+            "vertical-rl",
+            "horizontal-tb"
+          ],
+          "enumDescriptions": [
+            "竖排（从右向左书写）",
+            "横排（从左向右书写）"
+          ],
+          "default": "horizontal-tb",
+          "scope": "window",
+          "description": "稿纸的书写方向"
+        },
+        "gaozhi.gridColor": {
+          "type": "string",
+          "enum": [
+            "solarized",
+            "green",
+            "red",
+            "dark"
+          ],
+          "enumDescriptions": [
+            "暖沙：暖白纸＋淡灰格线（默认，长时间阅读最舒适）",
+            "竹影：浅豆绿纸＋豆绿格线，护眼",
+            "枫笺：米红纸＋赭红格线，暖而不燥",
+            "夜墨：深色纸＋极弱格线，夜间写作不刺眼"
+          ],
+          "default": "solarized",
+          "scope": "window",
+          "description": "稿纸配色方案：暖沙 / 竹影 / 枫笺 / 夜墨"
+        },
+        "gaozhi.charsPerLine": {
+          "type": "number",
+          "default": 20,
+          "minimum": 5,
+          "maximum": 100,
+          "scope": "window",
+          "description": "每行的格数（字数）"
+        },
+        "gaozhi.linesPerPage": {
+          "type": "number",
+          "default": 20,
+          "minimum": 4,
+          "maximum": 100,
+          "scope": "window",
+          "description": "每页的行数"
+        },
+        "gaozhi.autoIndent": {
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "description": "段落换行（Enter）时是否自动在行首插入两个全角空格（首行缩进两格）"
+        },
+        "gaozhi.includeMarkdown": {
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "description": "Markdown（.md）是否也用稿纸打开。默认开启；关闭后只有 .txt 由稿纸接管，.md 用普通编辑器。"
+        },
+        "gaozhi.zoom": {
+          "type": "number",
+          "enum": [
+            0,
+            1,
+            1.25,
+            1.5,
+            1.75,
+            2
+          ],
+          "enumDescriptions": [
+            "适应窗口（自动算成整页正好一屏）",
+            "100%（原始大小）",
+            "125%",
+            "150%",
+            "175%",
+            "200%"
+          ],
+          "default": 1,
+          "scope": "window",
+          "description": "稿纸页面缩放倍率（只放大显示，不影响导出与字数统计）"
+        },
+        "gaozhi.bodyFont": {
+          "type": "string",
+          "enum": [
+            "wenkai",
+            "lakeus"
+          ],
+          "enumDescriptions": [
+            "霞鹜文楷等宽 GB（默认；版心与页码固定用它）",
+            "远星夜行 = 851遠星夜行手寫體（Lakejason0，34,332 字形）"
+          ],
+          "default": "wenkai",
+          "scope": "window",
+          "description": "正文字体：霞鹜文楷（默认）/ 远星夜行（缺字自动回落到霞鹜）"
+        },
+        "gaozhi.pomodoro.focusMinutes": {
+          "type": "number",
+          "default": 25,
+          "minimum": 1,
+          "maximum": 180,
+          "scope": "window",
+          "description": "番茄钟：专注时长（分钟）"
+        },
+        "gaozhi.pomodoro.breakMinutes": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "maximum": 60,
+          "scope": "window",
+          "description": "番茄钟：休息时长（分钟）"
+        },
+        "gaozhi.highlightDialogue": {
+          "type": "boolean",
+          "default": false,
+          "scope": "window",
+          "description": "是否给引号内的对话（“…” / 「…」）另行着色（中文版默认关闭：对话与正文统一用墨蓝色，不区分）"
+        },
+        "gaozhi.backup.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "description": "是否将编辑中的稿件（稿纸编辑器打开的文档，以及写作项目内的 .txt / .md）自动备份到扩展专用存储区。不会在项目文件夹内创建文件。"
+        },
+        "gaozhi.backup.intervalMinutes": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "maximum": 120,
+          "scope": "window",
+          "description": "创建新备份版本的间隔（分钟）。间隔内的编辑会覆盖最新版本，输入后约 1.5 秒保存。"
+        },
+        "gaozhi.backup.maxSnapshots": {
+          "type": "number",
+          "default": 50,
+          "minimum": 1,
+          "maximum": 500,
+          "scope": "window",
+          "description": "每个文件保留的备份版本数，超出后从最旧的开始删除。"
+        }
+      }
+    },
+    "keybindings": [
+      {
+        "command": "gaozhi.toggleQuotes",
+        "title": "引号互转（西式 ⇄ 直角）"
+      },
+      {
+        "command": "gaozhi.toggleBlankLines",
+        "title": "段间空行（添加 / 清除）"
+      },
+      {
+        "command": "gaozhi.toggleIndent",
+        "title": "首行缩进（添加 / 清除）"
+      },
+      {
+        "command": "gaozhi.toggleZen",
+        "key": "cmd+alt+z",
+        "mac": "cmd+alt+z",
+        "win": "ctrl+alt+z",
+        "linux": "ctrl+alt+z"
+      }
+    ]
+  },
+  "scripts": {
+    "compile": "tsc --noEmit && node esbuild.js",
+    "watch": "node esbuild.js --watch",
+    "build": "tsc --noEmit && node esbuild.js --production",
+    "test": "node --import tsx --test 'test/**/*.test.ts' 'test/*.test.ts'",
+    "vscode:prepublish": "npm run build",
+    "test:bundle": "npm run build && node --test test/build/*.test.cjs",
+    "test:smoke": "npm run build && node test/smoke/activate.cjs"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "~1.85.0",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.7.0",
+    "typescript": "^5.4.0"
+  },
+  "dependencies": {
+    "jsonc-parser": "^3.3.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/snihqi/fangge-gaozhi.git"
+  }
+}

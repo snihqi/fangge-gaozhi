@@ -1,0 +1,603 @@
+/**
+ * Global Theme Stylesheet (一元管理スタイルシート)
+ * すべての色・フォント・サイズ・余白・角丸・影は src/core/theme.ts から注入される
+ * CSS Variables (--gaozhi-*) を参照し、コンポーネント内のハードコードを排除する。
+ */
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background-color: var(--gaozhi-canvas-bg);
+  color: var(--gaozhi-text-main);
+  font-family: var(--gaozhi-font-family);
+  overflow: hidden;
+  user-select: none;
+}
+
+.gaozhi-app {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100vh;
+}
+
+/* ツールバー（1 行に収める） */
+.gaozhi-toolbar {
+  min-height: var(--gaozhi-toolbar-height);
+  background-color: var(--gaozhi-toolbar-bg);
+  border-bottom: var(--gaozhi-inner-border-width) solid var(--gaozhi-toolbar-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  /* 工具栏本身不折行；由左区在窄窗口下折行，右侧时钟/番茄钟保持原位 */
+  flex-wrap: nowrap;
+  padding: var(--gaozhi-spacing-xs) var(--gaozhi-spacing-md);
+  font-family: var(--gaozhi-ui-font-family);
+  font-size: var(--gaozhi-toolbar-font-size);
+  gap: var(--gaozhi-spacing-sm);
+  flex-shrink: 0;
+  position: relative;
+  z-index: 30;
+  /* 下拉菜单要能盖住下方稿纸，这里不能裁切 */
+  overflow: visible;
+}
+
+.gaozhi-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: var(--gaozhi-spacing-md);
+  flex-wrap: wrap;
+  row-gap: var(--gaozhi-spacing-xs);
+  min-width: 0;
+  color: var(--gaozhi-text-main);
+}
+
+.gaozhi-control-group {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--gaozhi-spacing-xs);
+  color: var(--gaozhi-text-muted);
+  flex: 0 0 auto;
+}
+
+/* 右侧：当前时间 + 番茄钟 */
+.gaozhi-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: var(--gaozhi-spacing-md);
+  flex: 0 0 auto;
+  padding-right: var(--gaozhi-spacing-xs);
+}
+
+.gaozhi-menu {
+  position: relative;
+  margin-left: var(--gaozhi-spacing-xs);
+  align-self: center;
+}
+
+.gaozhi-menu-toggle {
+  min-width: 76px;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.gaozhi-menu-list {
+  display: none;
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 60;
+  min-width: 230px;
+  padding: 4px;
+  border-radius: 6px;
+  border: 1px solid var(--gaozhi-grid-primary);
+  background: var(--gaozhi-paper-bg);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.28);
+}
+
+.gaozhi-menu.is-open .gaozhi-menu-list {
+  display: block;
+}
+
+.gaozhi-menu-item {
+  display: block;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--gaozhi-text-main);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.gaozhi-menu-item:hover {
+  background: var(--gaozhi-active-cell-bg);
+}
+
+.gaozhi-menu-item-label {
+  display: block;
+  font-size: 13px;
+}
+
+.gaozhi-menu-item small {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--gaozhi-text-muted);
+  opacity: 0.85;
+}
+
+.gaozhi-clock {
+  color: var(--gaozhi-text-muted);
+  font-weight: var(--gaozhi-font-weight-bold);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  user-select: none;
+}
+
+.gaozhi-pomodoro {
+  font-variant-numeric: tabular-nums;
+  min-width: 92px;
+  text-align: center;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.gaozhi-pomodoro.is-running {
+  border-color: var(--gaozhi-accent-color);
+  color: var(--gaozhi-accent-color);
+}
+
+.gaozhi-pomodoro.is-break {
+  color: var(--gaozhi-text-muted);
+}
+
+.gaozhi-pomodoro.is-break.is-running {
+  border-color: var(--gaozhi-grid-primary);
+  color: var(--gaozhi-grid-primary);
+}
+
+.gaozhi-btn {
+  font-family: var(--gaozhi-ui-font-family);
+  font-size: var(--gaozhi-toolbar-font-size);
+  color: var(--gaozhi-text-main);
+  background-color: var(--gaozhi-paper-bg);
+  border: var(--gaozhi-inner-border-width) solid var(--gaozhi-toolbar-border);
+  border-radius: var(--gaozhi-border-radius-sm);
+  padding: var(--gaozhi-spacing-xs) var(--gaozhi-spacing-sm);
+  cursor: pointer;
+}
+
+.gaozhi-btn:hover,
+.gaozhi-btn:hover {
+  border-color: var(--gaozhi-grid-primary);
+}
+
+.gaozhi-btn-primary {
+  background-color: var(--gaozhi-accent-color);
+  color: var(--gaozhi-paper-bg);
+  border-color: var(--gaozhi-accent-color);
+}
+
+/* 原稿用紙スクロールビューポート */
+.gaozhi-viewport {
+  flex: 1;
+  overflow: auto;
+  /* 常驻滚动条 + 预留槽位：长文可以直接拖拽定位，且出现/消失不引起版面跳动 */
+  scrollbar-gutter: stable;
+  padding: var(--gaozhi-spacing-lg);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--gaozhi-page-gap);
+  position: relative;
+}
+
+/* 画面外ページの大きさを維持し、セルは表示範囲付近だけ生成する。 */
+.gaozhi-page-placeholder {
+  width: var(--gaozhi-measured-page-width);
+  height: var(--gaozhi-measured-page-height);
+  flex-shrink: 0;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+/* 原稿用紙1枚（400字詰めシート） */
+.gaozhi-sheet-page {
+  background-color: var(--gaozhi-paper-bg);
+  padding: var(--gaozhi-page-padding);
+  box-shadow: var(--gaozhi-page-shadow);
+  border-radius: var(--gaozhi-border-radius-sm);
+  position: relative;
+  flex-shrink: 0;
+  width: max-content;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.gaozhi-sheet-frame {
+  border: var(--gaozhi-outer-border-width) solid var(--gaozhi-grid-primary);
+  display: flex;
+  background-color: var(--gaozhi-paper-bg);
+}
+
+.gaozhi-sheet-page[data-mode="vertical-rl"] .gaozhi-sheet-frame {
+  flex-direction: row-reverse;
+}
+
+.gaozhi-sheet-page[data-mode="horizontal-tb"] .gaozhi-sheet-frame {
+  flex-direction: column;
+}
+
+.gaozhi-half {
+  display: flex;
+}
+
+.gaozhi-sheet-page[data-mode="vertical-rl"] .gaozhi-half {
+  flex-direction: row-reverse;
+}
+
+.gaozhi-sheet-page[data-mode="horizontal-tb"] .gaozhi-half {
+  flex-direction: column;
+}
+
+/* 各行与行间留白 */
+.gaozhi-line {
+  display: flex;
+  position: relative;
+}
+
+.gaozhi-sheet-page[data-mode="vertical-rl"] .gaozhi-line {
+  flex-direction: column;
+  margin-left: var(--gaozhi-ruby-gap);
+  border-left: var(--gaozhi-inner-border-width) solid var(--gaozhi-grid-primary);
+  border-right: var(--gaozhi-inner-border-width) solid var(--gaozhi-grid-primary);
+}
+
+.gaozhi-sheet-page[data-mode="horizontal-tb"] .gaozhi-line {
+  flex-direction: row;
+  margin-top: var(--gaozhi-ruby-gap);
+  border-top: var(--gaozhi-inner-border-width) solid var(--gaozhi-grid-primary);
+  border-bottom: var(--gaozhi-inner-border-width) solid var(--gaozhi-grid-primary);
+}
+
+/* 1マス（セル） */
+.gaozhi-cell {
+  width: var(--gaozhi-cell-size);
+  height: var(--gaozhi-cell-size);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  font-size: var(--gaozhi-cell-font-size);
+  cursor: text;
+}
+
+.gaozhi-sheet-page[data-mode="vertical-rl"] .gaozhi-cell {
+  border-bottom: var(--gaozhi-inner-border-width) solid var(--gaozhi-grid-sub);
+}
+
+.gaozhi-sheet-page[data-mode="vertical-rl"] .gaozhi-cell:last-child {
+  border-bottom: none;
+}
+
+.gaozhi-sheet-page[data-mode="horizontal-tb"] .gaozhi-cell {
+  border-right: var(--gaozhi-inner-border-width) solid var(--gaozhi-grid-sub);
+}
+
+.gaozhi-sheet-page[data-mode="horizontal-tb"] .gaozhi-cell:last-child {
+  border-right: none;
+}
+
+.gaozhi-cell:hover {
+  background-color: var(--gaozhi-active-cell-bg);
+}
+
+.gaozhi-cell.is-selected {
+  background-color: var(--gaozhi-cursor-bg);
+  outline: var(--gaozhi-inner-border-width) dashed var(--gaozhi-cursor-border);
+  outline-offset: -1px;
+  z-index: 1;
+}
+
+.gaozhi-cell.is-cursor {
+  background-color: var(--gaozhi-cursor-bg);
+  outline: var(--gaozhi-outer-border-width) solid var(--gaozhi-cursor-border);
+  outline-offset: -2px;
+  z-index: 2;
+}
+
+.gaozhi-char {
+  line-height: 1;
+  pointer-events: none;
+}
+
+.gaozhi-sheet-page[data-mode="vertical-rl"] .gaozhi-char {
+  writing-mode: vertical-rl;
+  text-orientation: upright;
+}
+
+
+/* 竖排标点：水平排布 + 运行时实测墨迹后平移，保证落在格心 */
+.gaozhi-sheet-page[data-mode="vertical-rl"] .gaozhi-char--center {
+  writing-mode: horizontal-tb;
+  text-orientation: mixed;
+}
+
+/* 破折号：竖排时转 90° 成竖线（字体无该符号的竖排字形） */
+.gaozhi-sheet-page[data-mode="vertical-rl"] .gaozhi-char--dash {
+  display: inline-block;
+  transform: rotate(90deg);
+}
+
+.gaozhi-cell.is-dialogue .gaozhi-char {
+  color: var(--gaozhi-text-dialogue);
+}
+
+/* 行首禁则：单个标点悬挂到稿纸格外（与正文字号一致，不挤压末字） */
+.gaozhi-hanging {
+  position: absolute;
+  width: var(--gaozhi-cell-size);
+  height: var(--gaozhi-cell-size);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--gaozhi-cell-font-size);
+  color: var(--gaozhi-text-main);
+  line-height: 1;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.gaozhi-sheet-page[data-mode="horizontal-tb"] .gaozhi-hanging {
+  left: 100%;
+  top: 0;
+}
+
+.gaozhi-sheet-page[data-mode="vertical-rl"] .gaozhi-hanging {
+  top: 100%;
+  left: 0;
+  writing-mode: vertical-rl;
+  text-orientation: upright;
+}
+
+
+/* 中央の柱（はしら）と魚尾（ぎょび） */
+.gaozhi-hashira {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  /* 版心（鱼尾处）的文件名与页码固定用霞鹜：它是界面文字，不随正文字体变化 */
+  font-family: var(--gaozhi-font-wenkai);
+  color: var(--gaozhi-grid-primary);
+  font-size: var(--gaozhi-toolbar-font-size);
+  padding: var(--gaozhi-spacing-sm) 0;
+  user-select: none;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.gaozhi-sheet-page[data-mode="vertical-rl"] .gaozhi-hashira {
+  width: var(--gaozhi-hashira-width);
+  flex-direction: column;
+  writing-mode: horizontal-tb;
+  border-left: var(--gaozhi-inner-border-width) solid var(--gaozhi-grid-primary);
+  border-right: var(--gaozhi-inner-border-width) solid var(--gaozhi-grid-primary);
+  margin-left: var(--gaozhi-ruby-gap);
+}
+
+.gaozhi-sheet-page[data-mode="vertical-rl"] .gaozhi-hashira > * {
+  writing-mode: vertical-rl;
+  text-orientation: upright;
+  white-space: nowrap;
+  line-height: 1;
+}
+
+.gaozhi-sheet-page[data-mode="vertical-rl"] .gaozhi-hashira-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-height: 45%;
+}
+
+.gaozhi-sheet-page[data-mode="horizontal-tb"] .gaozhi-hashira {
+  height: var(--gaozhi-hashira-width);
+  flex-direction: row;
+  padding: 0 var(--gaozhi-spacing-sm);
+  border-top: var(--gaozhi-inner-border-width) solid var(--gaozhi-grid-primary);
+  border-bottom: var(--gaozhi-inner-border-width) solid var(--gaozhi-grid-primary);
+  margin-top: var(--gaozhi-ruby-gap);
+}
+
+.gaozhi-sheet-page[data-mode="horizontal-tb"] .gaozhi-hashira > * {
+  white-space: nowrap;
+  line-height: 1;
+}
+
+.gaozhi-gyobi {
+  font-weight: var(--gaozhi-font-weight-bold);
+  color: var(--gaozhi-grid-primary);
+}
+
+/* フローティング直接入力・IME変換レイヤー */
+.gaozhi-ime-input {
+  position: fixed;
+  width: var(--gaozhi-cell-size);
+  height: var(--gaozhi-cell-size);
+  opacity: 0;
+  padding: 0;
+  margin: 0;
+  border: none;
+  outline: none;
+  resize: none;
+  overflow: hidden;
+  z-index: 10;
+  font-family: var(--gaozhi-font-family);
+  font-size: var(--gaozhi-cell-font-size);
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+}
+
+/* IME 組立中の表示：格子と同じ高さ、紙色の下地＋枠線、正文字号のまま */
+.gaozhi-ime-input.is-composing {
+  opacity: 1;
+  width: calc(var(--gaozhi-cell-size) * 3);
+  min-width: 0;
+  height: var(--gaozhi-cell-size);
+  min-height: 0;
+  padding: 0 var(--gaozhi-spacing-xs);
+  margin: 0;
+  line-height: calc(var(--gaozhi-cell-size) - 4px);
+  font-size: var(--gaozhi-cell-font-size);
+  white-space: nowrap;
+  overflow: hidden;
+  background: var(--gaozhi-paper-bg);
+  color: var(--gaozhi-text-main);
+  border: var(--gaozhi-outer-border-width) solid var(--gaozhi-cursor-border);
+  border-radius: var(--gaozhi-border-radius-sm);
+  box-shadow: none;
+  z-index: 30;
+  text-align: left;
+}
+
+/* ── バックアップ比較画面（用两张稿纸并排比较） ── */
+.gaozhi-compare-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+.gaozhi-compare-pane {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.gaozhi-compare-pane + .gaozhi-compare-pane {
+  border-left: var(--gaozhi-outer-border-width) solid var(--gaozhi-toolbar-border);
+}
+
+.gaozhi-compare-pane-header {
+  min-height: var(--gaozhi-toolbar-height);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--gaozhi-spacing-sm);
+  flex-wrap: wrap;
+  padding: var(--gaozhi-spacing-xs) var(--gaozhi-spacing-md);
+  background-color: var(--gaozhi-toolbar-bg);
+  border-bottom: var(--gaozhi-inner-border-width) solid var(--gaozhi-toolbar-border);
+  font-family: var(--gaozhi-ui-font-family);
+  font-size: var(--gaozhi-toolbar-font-size);
+}
+
+.gaozhi-compare-pane-title {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gaozhi-spacing-xs);
+  min-width: 0;
+}
+
+.gaozhi-compare-pane-detail {
+  color: var(--gaozhi-text-muted);
+}
+
+.gaozhi-cell.is-diff-changed {
+  background-color: var(--gaozhi-diff-changed-bg);
+}
+
+/* 悬挂（行首禁则挤出格外）的标点同样要水平排布后再按实测位移居中。
+   该选择器比 .gaozhi-hanging 多一个类，确保不受规则书写顺序影响。 */
+.gaozhi-sheet-page[data-mode="vertical-rl"] .gaozhi-hanging.gaozhi-char--center {
+  writing-mode: horizontal-tb;
+  text-orientation: mixed;
+}
+
+/* 顶栏「值选择」下拉：与「整理」菜单同款外观，避免原生 <select> 在 macOS 上的系统弹窗 */
+.gaozhi-menu--select .gaozhi-menu-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--gaozhi-spacing-sm);
+  /* 固定宽度：字体名长短不一时按钮宽度恒定，工具栏不会因此折行
+     （折行会改变视口高度，进而让「适应窗口」算出不同倍率） */
+  width: 116px;
+  min-width: 116px;
+  text-align: left;
+  overflow: hidden;
+}
+
+.gaozhi-menu-toggle-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gaozhi-menu-toggle-caret {
+  flex: 0 0 auto;
+}
+
+.gaozhi-menu--select .gaozhi-menu-list {
+  min-width: 100%;
+  white-space: nowrap;
+}
+
+.gaozhi-menu-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px 5px 24px;
+  position: relative;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.gaozhi-menu-option.is-selected::before {
+  content: '✓';
+  position: absolute;
+  left: 8px;
+  color: var(--gaozhi-accent-color, #b3743d);
+}
+
+.gaozhi-menu-option:focus-visible {
+  outline: 2px solid var(--gaozhi-accent-color, #b3743d);
+  outline-offset: -2px;
+}
+
+/* 长文导航：给视口一条常显的滚动条（macOS 默认是浮层，静置会消失） */
+.gaozhi-viewport::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+.gaozhi-viewport::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.gaozhi-viewport::-webkit-scrollbar-thumb {
+  background: var(--gaozhi-text-muted);
+  border: 3px solid transparent;
+  border-radius: 6px;
+  background-clip: padding-box;
+}
+
+.gaozhi-viewport::-webkit-scrollbar-thumb:hover {
+  background: var(--gaozhi-text-main);
+  background-clip: padding-box;
+}
+
+.gaozhi-viewport::-webkit-scrollbar-corner {
+  background: transparent;
+}

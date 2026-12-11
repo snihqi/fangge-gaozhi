@@ -1,0 +1,43 @@
+# 打 tag（v1.0.0 这种）时：跑测试 → 打包 vsix → 建 GitHub Release 并附上 vsix。
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - run: npm ci
+
+      - name: 校验 tag 与 package.json 版本一致
+        run: |
+          version=$(node -p "require('./package.json').version")
+          test "v${version}" = "${GITHUB_REF_NAME}" || { echo "tag 与版本不一致"; exit 1; }
+
+      - name: 测试
+        run: |
+          npm test
+          npm run test:bundle
+
+      - name: 打包
+        run: npx --yes @vscode/vsce package --no-dependencies --out "fangge-gaozhi-${GITHUB_REF_NAME#v}.vsix"
+
+      - name: 发布 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" "fangge-gaozhi-${GITHUB_REF_NAME#v}.vsix" \
+            --title "${GITHUB_REF_NAME}" --notes-file CHANGELOG.md --verify-tag
