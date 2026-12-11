@@ -17,7 +17,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - run: npm ci
@@ -39,5 +39,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" "fangge-gaozhi-${GITHUB_REF_NAME#v}.vsix" \
-            --title "${GITHUB_REF_NAME}" --notes-file CHANGELOG.md --verify-tag
+          vsix="fangge-gaozhi-${GITHUB_REF_NAME#v}.vsix"
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            # Release 已存在（例如手工建过）：只补附件，避免整个 workflow 失败
+            gh release upload "${GITHUB_REF_NAME}" "$vsix" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" "$vsix" \
+              --title "${GITHUB_REF_NAME}" --notes-file CHANGELOG.md --verify-tag
+          fi
