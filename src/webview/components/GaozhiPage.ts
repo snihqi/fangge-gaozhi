@@ -44,6 +44,9 @@ export class GaozhiSheetRenderer {
   private readonly viewport: HTMLElement;
   private activeCellEl: HTMLElement | null = null;
   private markedCells: HTMLElement[] = [];
+  /** 光标 / 选区状态：只由 updateCursor 写入，建页时据此补标记（见 markPage） */
+  private lastCursor: CellCoordinates | null = null;
+  private lastAnchor: CellCoordinates | null = null;
   private isMouseSelecting: boolean = false;
   private shells: HTMLDivElement[] = [];
   private pageCache = new Map<number, { el: HTMLElement; sig: string }>();
@@ -237,59 +240,111 @@ export class GaozhiSheetRenderer {
    * 只更新光标与选区高亮，不重建任何 DOM。
    * 之前光标位置参与页面缓存签名，点一下格子就要重建整页（400 格），既卡又会在点击途中换掉节点，
    * 造成「点了没反应」。现在光标与内容渲染解耦。
+   *
+   * 光标与选区的状态（lastCursor / lastAnchor）只在这里写入（铁律 3：单一写入者）。
+   * 页面是按需建出来的：被回收后再滚回来重建时，建页逻辑会用这里记下的状态把标记补回去（markPage），
+   * 否则全选后翻几页再翻回来，选区和光标的高亮就都没了。
    */
   public updateCursor(cursor: CellCoordinates, anchor: CellCoordinates | null): void {
+    this.lastCursor = cursor;
+    this.lastAnchor = anchor;
+
     // 只清上一次标记过的格子（原来是每次遍历所有已渲染格子的 dataset，动辄上千个）
     for (const el of this.markedCells) {
       el.classList.remove('is-cursor', 'is-selected');
     }
     this.markedCells = [];
+    this.activeCellEl = null;
 
-    const active = this.ensureCellElement(cursor.globalLineIndex, cursor.cellIndex);
-    this.activeCellEl = active;
-    if (active) {
-      active.classList.add('is-cursor');
-      this.markedCells.push(active);
-    }
-
-    const samePoint =
-      !anchor ||
-      (anchor.globalLineIndex === cursor.globalLineIndex && anchor.cellIndex === cursor.cellIndex);
-    if (samePoint) {
-      return;
-    }
-
-    // 选区只在涉及的行里找，并且每页只查落在该页范围内的行：
-    // 原来每页都把 [from,to] 全部行查一遍，全选 500 页的稿子要做上万次 querySelectorAll
-    const lpp = this.linesPerPageOfLayout();
-    if (!lpp) return;
-    const fromLine = Math.min(anchor!.globalLineIndex, cursor.globalLineIndex);
-    const toLine = Math.max(anchor!.globalLineIndex, cursor.globalLineIndex);
-    for (const [index, entry] of this.pageCache) {
-      const lo = Math.max(fromLine, index * lpp);
-      const hi = Math.min(toLine, index * lpp + lpp - 1);
-      for (let l = lo; l <= hi; l++) {
-        const cells = entry.el.querySelectorAll<HTMLElement>(
-          `[data-global-line="${l}"] .gaozhi-cell`
-        );
-        if (cells.length === 0) continue;
-        cells.forEach((el) => {
-          if (el === active) return;
-          const cellIndex = Number(el.dataset.cellIndex);
-          if (isCellInSelection({ globalLineIndex: l, cellIndex }, anchor, cursor)) {
-            el.classList.add('is-selected');
-            this.markedCells.push(el);
-          }
-        });
-      }
+    // 光标所在页必须在 DOM 里（被回收了会就地重建，建页时已经按上面的状态标好）
+    this.ensureCellElement(cursor.globalLineIndex, cursor.cellIndex);
+    for (const index of this.pageCache.keys()) {
+      this.markPage(index);
     }
   }
 
+  /**
+   * 按 lastCursor / lastAnchor 给第 index 页的格子贴 is-cursor / is-selected（幂等，可重复调用）。
+   * 选区只在涉及的行里找，并且只查落在该页范围内的行：
+   * 原来每页都把 [from,to] 全部行查一遍，全选 500 页的稿子要做上万次 querySelectorAll。
+   */
+  private markPage(index: number): void {
+    const cursor = this.lastCursor;
+    const entry = this.pageCache.get(index);
+    const lpp = this.linesPerPageOfLayout();
+    if (!cursor || !entry || !lpp) return;
+
+    const pageFirst = index * lpp;
+    const pageLast = pageFirst + lpp - 1;
+
+    const anchor = this.lastAnchor;
+    const samePoint =
+      !anchor ||
+      (anchor.globalLineIndex === cursor.globalLineIndex && anchor.cellIndex === cursor.cellIndex);
+
+    // 这一页跟光标、选区都不沾边就直接走人：按键时每帧都会把所有缓存页走一遍，
+    // 没这道闸门的话，7 页稿纸每敲一个字都要做 7 次 querySelector。
+    const cursorInPage = cursor.globalLineIndex >= pageFirst && cursor.globalLineIndex <= pageLast;
+    const selLo = samePoint ? pageLast + 1 : Math.min(anchor!.globalLineIndex, cursor.globalLineIndex);
+    const selHi = samePoint ? pageFirst - 1 : Math.max(anchor!.globalLineIndex, cursor.globalLineIndex);
+    if (!cursorInPage && (selHi < pageFirst || selLo > pageLast)) return;
+
+    let active: HTMLElement | null = null;
+
+    if (cursorInPage) {
+      active = entry.el.querySelector<HTMLElement>(
+        `.gaozhi-cell[data-global-line="${cursor.globalLineIndex}"][data-cell-index="${cursor.cellIndex}"]`
+      );
+      if (active) {
+        this.activeCellEl = active;
+        if (!active.classList.contains('is-cursor')) {
+          active.classList.add('is-cursor');
+          this.markedCells.push(active);
+        }
+      }
+    }
+
+    if (samePoint) return;
+
+    const lo = Math.max(selLo, pageFirst);
+    const hi = Math.min(selHi, pageLast);
+    for (let l = lo; l <= hi; l++) {
+      const cells = entry.el.querySelectorAll<HTMLElement>(`[data-global-line="${l}"] .gaozhi-cell`);
+      cells.forEach((el) => {
+        if (el === active || el.classList.contains('is-selected')) return;
+        const cellIndex = Number(el.dataset.cellIndex);
+        if (isCellInSelection({ globalLineIndex: l, cellIndex }, anchor, cursor)) {
+          el.classList.add('is-selected');
+          this.markedCells.push(el);
+        }
+      });
+    }
+  }
+
+  /** 页面 DOM 被丢弃（回收或被新内容替换）时，把它里面的格子从「已标记」清单里摘掉，免得滚动时泄漏已脱离的节点 */
+  private forgetMarks(root: HTMLElement): void {
+    if (this.markedCells.length === 0) return;
+    this.markedCells = this.markedCells.filter((el) => !root.contains(el));
+  }
+
+  /** 回收第 index 页的 DOM（远离视口 / 页数变少 / 内容已过期） */
+  private dropPage(index: number, entry: { el: HTMLElement }): void {
+    entry.el.remove();
+    this.pageCache.delete(index);
+    this.forgetMarks(entry.el);
+  }
+
+  /**
+   * 重绘稿纸。
+   *
+   * 第 4 个参数原本是 selectionAnchorCoords，但 render 从来不读它——
+   * 选区一律由紧随其后的 updateCursor(coords, anchor) 贴类，重绘阶段拿到锚点也没用。
+   * 留着只会让调用方以为「传了锚点就会画出选区」。1.0.3 已移除。
+   */
   public render(
     layout: DocumentLayoutResult,
     config: GaozhiConfig,
     cursorCoords: CellCoordinates,
-    selectionAnchorCoords: CellCoordinates | null,
     fileName: string,
     options: SheetRenderOptions = {}
   ): void {
@@ -316,8 +371,7 @@ export class GaozhiSheetRenderer {
     }
     for (const [index, entry] of this.pageCache) {
       if (index >= pageCount) {
-        entry.el.remove();
-        this.pageCache.delete(index);
+        this.dropPage(index, entry);
       }
     }
 
@@ -420,15 +474,13 @@ export class GaozhiSheetRenderer {
     // 远离视口的页释放 DOM，保持长文滚动流畅
     for (const [index, entry] of this.pageCache) {
       if (index < startIndex - 1 || index > endIndex + 1) {
-        entry.el.remove();
-        this.pageCache.delete(index);
+        this.dropPage(index, entry);
       } else if (index < startIndex || index > endIndex) {
         // 边缘缓冲页本轮没有重新校验：内容已过期的直接丢掉（滚到时会按新内容重建），
         // 免得陈旧 DOM 被光标定位/查找当成真实页
         const page = layout.pages[index];
         if (!page || entry.sig !== this.pageSignature(layout, page, index, config, this.lastFileName)) {
-          entry.el.remove();
-          this.pageCache.delete(index);
+          this.dropPage(index, entry);
         }
       }
     }
@@ -456,12 +508,16 @@ export class GaozhiSheetRenderer {
       return false;
     }
     const el = this.buildPageElement(page);
+    // 被新内容替换掉的旧页：它里面标记过的格子要从清单里摘掉
+    if (cached) this.forgetMarks(cached.el);
     shell.replaceChildren(el);
     this.pageCache.set(index, { el, sig });
+    // 新建的页不带光标/选区类名：按 updateCursor 记下的状态补上（滚动/跳转建出的页没人会再调 updateCursor）
+    this.markPage(index);
     return true;
   }
 
-  /** 构造一页稿纸 DOM（内容与当前光标/选区状态一致） */
+  /** 构造一页稿纸 DOM（只含内容；光标/选区标记由 markPage 另行贴上） */
   private buildPageElement(page: DocumentLayoutResult['pages'][number]): HTMLElement {
     const config = this.lastConfig!;
     const halfLines = Math.floor(config.linesPerPage / 2);

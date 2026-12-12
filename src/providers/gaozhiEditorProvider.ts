@@ -6,6 +6,7 @@ import * as crypto from 'crypto';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { computeMinimalEdit } from '../core/textDiff';
+import { editAccepted, HostDocLike, HostEditPlan, isOwnChange, planHostEdit } from '../core/editSync';
 import { toggleQuoteStyle } from '../core/quoteMapping';
 import { toggleBlankLines, toggleParagraphIndent } from '../core/textTools';
 import {
@@ -58,8 +59,15 @@ function toWebviewText(document: vscode.TextDocument): string {
   return document.eol === vscode.EndOfLine.CRLF ? text.replace(/\r\n/g, '\n') : text;
 }
 
-function fromWebviewText(document: vscode.TextDocument, text: string): string {
-  return document.eol === vscode.EndOfLine.CRLF ? text.replace(/\r?\n/g, '\r\n') : text;
+/** vscode.TextDocument → 编辑同步协议用的最小文档视图（见 core/editSync.ts） */
+function asHostDoc(document: vscode.TextDocument): HostDocLike {
+  return {
+    version: document.version,
+    eolLength: document.eol === vscode.EndOfLine.CRLF ? 2 : 1,
+    lineCount: document.lineCount,
+    lineStartOffset: (line) => document.offsetAt(new vscode.Position(line, 0)),
+    length: document.offsetAt(document.lineAt(document.lineCount - 1).range.end),
+  };
 }
 
 async function applyTextTransform(document: vscode.TextDocument, nextText: string): Promise<void> {
@@ -90,11 +98,7 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
 
   constructor(
     private readonly context: vscode.ExtensionContext,
-    private readonly onDocumentUpdated: (doc: vscode.TextDocument) => void,
-    private readonly onExportRequested: (
-      doc: vscode.TextDocument,
-      format: 'html' | 'combined'
-    ) => void
+    private readonly onDocumentUpdated: (doc: vscode.TextDocument) => void
   ) {}
 
   /** 現在フォーカスされている原稿用紙エディタの文書（無ければ undefined） */
@@ -143,7 +147,11 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
 
     webviewPanel.webview.html = this.getHtmlForWebview(webviewPanel.webview);
 
-    let applyingWebviewText: string | undefined;
+    /**
+     * 最近一次由 webview 发起、尚未在改动事件里「认领」的编辑。
+     * 对应的改动事件到达时认领并清空（不广播全文）；事件来得比 applyEdit 完成晚也能认出来。
+     */
+    let ownEdit: HostEditPlan | undefined;
 
     const postToWebview = (message: HostToWebviewMessage) => {
       void webviewPanel.webview.postMessage(message);
@@ -164,25 +172,36 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
             break;
           }
           case 'EDIT_TEXT': {
-            let accepted = msg.version === document.version;
-            const nextText = fromWebviewText(document, msg.text);
-            const current = document.getText();
-            const diff = accepted ? computeMinimalEdit(current, nextText) : null;
-            if (diff) {
-              applyingWebviewText = nextText;
-              try {
-                const edit = new vscode.WorkspaceEdit();
-                edit.replace(
-                  document.uri,
-                  new vscode.Range(document.positionAt(diff.start), document.positionAt(diff.end)),
-                  diff.text
-                );
-                accepted = await vscode.workspace.applyEdit(edit);
-              } finally {
-                applyingWebviewText = undefined;
-              }
+            // 按键路径：只收改动片段、只回版本号（不再整篇往返，见 core/editSync.ts）
+            const plan = planHostEdit(asHostDoc(document), msg);
+            let applied = false;
+            if (plan) {
+              ownEdit = plan;
+              const edit = new vscode.WorkspaceEdit();
+              edit.replace(
+                document.uri,
+                new vscode.Range(
+                  document.positionAt(plan.rangeOffset),
+                  document.positionAt(plan.rangeOffset + plan.rangeLength)
+                ),
+                plan.text
+              );
+              applied = await vscode.workspace.applyEdit(edit);
             }
-            postToWebview({ type: 'EDIT_RESULT', accepted, text: toWebviewText(document), version: document.version });
+            if (plan && editAccepted(plan, applied, document.version)) {
+              postToWebview({ type: 'EDIT_RESULT', id: msg.id, accepted: true, version: document.version });
+            } else {
+              // 规划了但没落地（applyEdit 失败、期间有别的改动）：这次规划不能留着，
+              // 否则以后某次外部改动可能被误认成「自己刚发的」而不广播。
+              if (plan) ownEdit = undefined;
+              postToWebview({
+                type: 'EDIT_RESULT',
+                id: msg.id,
+                accepted: false,
+                version: document.version,
+                text: toWebviewText(document),
+              });
+            }
             break;
           }
           case 'PRESERVE_CONFLICT': {
@@ -214,10 +233,6 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
           }
           case 'SELECTION_STATS': {
             this.onSelectionStats?.(msg.chars);
-            break;
-          }
-          case 'REQUEST_EXPORT': {
-            this.onExportRequested(document, msg.format);
             break;
           }
           case 'TOGGLE_QUOTES': {
@@ -273,13 +288,19 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
           return;
         }
         this.onDocumentUpdated(document);
-        if (document.getText() !== applyingWebviewText && e.contentChanges.length > 0) {
-          postToWebview({
-            type: 'DOCUMENT_CHANGED',
-            text: toWebviewText(document),
-            version: document.version,
-          });
+        if (e.contentChanges.length === 0) {
+          return;
         }
+        // 自己发起的编辑：认领后不再广播（原来每次按键都要 getText() 整篇来比对）
+        if (ownEdit && isOwnChange(ownEdit, e.document.version, e.contentChanges)) {
+          ownEdit = undefined;
+          return;
+        }
+        postToWebview({
+          type: 'DOCUMENT_CHANGED',
+          text: toWebviewText(document),
+          version: document.version,
+        });
       }
     );
 

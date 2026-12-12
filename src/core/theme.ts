@@ -148,7 +148,6 @@ export interface ShapeAndShadowTokens {
   borderRadiusSm: string;
   borderRadiusMd: string;
   pageShadow: string;
-  modalShadow: string;
   outerBorderWidth: string;
   innerBorderWidth: string;
 }
@@ -263,7 +262,6 @@ export const SHAPE_AND_SHADOW_TOKENS: ShapeAndShadowTokens = {
   borderRadiusSm: '4px',
   borderRadiusMd: '6px',
   pageShadow: '0 4px 18px rgba(0, 0, 0, 0.12)',
-  modalShadow: '0 8px 24px rgba(0, 0, 0, 0.22)',
   outerBorderWidth: '2px',
   innerBorderWidth: '1px',
 };
@@ -319,11 +317,8 @@ export function buildCssVariables(config: GaozhiConfig): string {
     `--gaozhi-border-radius-sm: ${SHAPE_AND_SHADOW_TOKENS.borderRadiusSm};`,
     `--gaozhi-border-radius-md: ${SHAPE_AND_SHADOW_TOKENS.borderRadiusMd};`,
     `--gaozhi-page-shadow: ${SHAPE_AND_SHADOW_TOKENS.pageShadow};`,
-    `--gaozhi-modal-shadow: ${SHAPE_AND_SHADOW_TOKENS.modalShadow};`,
     `--gaozhi-outer-border-width: ${SHAPE_AND_SHADOW_TOKENS.outerBorderWidth};`,
     `--gaozhi-inner-border-width: ${SHAPE_AND_SHADOW_TOKENS.innerBorderWidth};`,
-    `--gaozhi-chars-per-line: ${config.charsPerLine};`,
-    `--gaozhi-lines-per-page: ${config.linesPerPage};`,
   ].join('\n');
 }
 
@@ -345,7 +340,11 @@ export type HostToWebviewMessage =
       text: string;
       version: number;
     }
-  | { type: 'EDIT_RESULT'; text: string; version: number; accepted: boolean }
+  /**
+   * 对 EDIT_TEXT（id 相同）的答复。接受时不带全文（按键路径上不再回传整篇）；
+   * 拒绝时附带宿主全文，webview 据此走冲突保全。
+   */
+  | { type: 'EDIT_RESULT'; id: number; version: number; accepted: boolean; text?: string }
   | {
       type: 'CONFIG_CHANGED';
       config: GaozhiConfig;
@@ -354,18 +353,18 @@ export type HostToWebviewMessage =
 export type WebviewToHostMessage =
   | { type: 'READY' }
   | {
+      /** 相对「宿主在 version 时的文本」的一次替换，LF 坐标（见 core/editSync.ts） */
       type: 'EDIT_TEXT';
-      text: string;
+      id: number;
       version: number;
+      start: number;
+      end: number;
+      text: string;
     }
   | { type: 'PRESERVE_CONFLICT'; text: string }
   | {
       type: 'UPDATE_CONFIG';
       partialConfig: Partial<GaozhiConfig>;
-    }
-  | {
-      type: 'REQUEST_EXPORT';
-      format: 'html' | 'combined';
     }
   | { type: 'CURSOR_CHANGED'; offset: number }
   | { type: 'SELECTION_STATS'; chars: number | null }

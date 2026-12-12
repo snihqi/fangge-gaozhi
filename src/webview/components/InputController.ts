@@ -109,14 +109,20 @@ export class GridInputController {
       e.preventDefault();
       const pasted = e.clipboardData?.getData('text/plain');
       if (pasted) {
-        const normalized = pasted.replace(/\r\n/g, '\n');
+        // 孤立 \r（老式 Mac 换行、个别网页复制出来的文本）也要一并规范化：
+        // 编辑协议明确拒收含 \r 的文本（planHostEdit），漏掉它会把一次粘贴变成
+        // 「编辑冲突 → 另开一个未保存文档」，稿子还在但流程很难看。
+        const normalized = pasted.replace(/\r\n?/g, '\n');
         this.commitInputText(normalized);
       }
     });
 
+    // copy / cut 必须像 Backspace / Delete / Enter / 打字一样检查 hasMultiSelection：
+    // 光标落在有字的格子上、并没有选中任何东西时，getSelectionInfo 也会返回那一格的字
+    // （rawEnd > rawStart），不检查的话无选区按 Cmd+X 会把光标下的字剪走、Cmd+C 会改写剪贴板。
     this.textarea.addEventListener('copy', (e: ClipboardEvent) => {
       const sel = this.callbacks.getSelectionInfo();
-      if (sel.rawEnd > sel.rawStart) {
+      if (sel.hasMultiSelection && sel.rawEnd > sel.rawStart) {
         e.preventDefault();
         const rawSlice = this.callbacks
           .getText()
@@ -127,7 +133,7 @@ export class GridInputController {
 
     this.textarea.addEventListener('cut', (e: ClipboardEvent) => {
       const sel = this.callbacks.getSelectionInfo();
-      if (sel.rawEnd > sel.rawStart) {
+      if (sel.hasMultiSelection && sel.rawEnd > sel.rawStart) {
         e.preventDefault();
         const fullText = this.callbacks.getText();
         const rawSlice = fullText.slice(sel.rawStart, sel.rawEnd);

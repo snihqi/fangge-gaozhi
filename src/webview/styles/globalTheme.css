@@ -636,7 +636,8 @@ body {
 .gaozhi-find-counter {
   min-width: 48px;
   text-align: center;
-  color: var(--gaozhi-text-sub, #888);
+  /* 原来写的是从未定义过的 --gaozhi-text-sub，永远吃兜底值 #888：暗色主题下不会跟着变 */
+  color: var(--gaozhi-text-muted);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
@@ -649,16 +650,21 @@ body {
   border: 1px solid var(--gaozhi-toolbar-border);
   border-radius: var(--gaozhi-border-radius-sm);
 }
-.gaozhi-find-bar button:hover { background: var(--gaozhi-toolbar-hover, #00000010); }
+/* 同理：--gaozhi-toolbar-hover 也没定义过，暗色主题下按钮悬停是近黑的淡块 */
+.gaozhi-find-bar button:hover {
+  background: color-mix(in srgb, var(--gaozhi-text-main) 8%, transparent);
+}
 
 .gaozhi-cell.is-found { background: #ffd54f99; }
 .gaozhi-cell.is-found-current { background: #ff9800cc; outline: 2px solid #ff6f00; }
 
-/* 柱里的页码（此前只有类名、没有样式，靠继承摆位） */
+/*
+ * 柱里的页码：**不要单独设 color / font-family / font-variant-numeric**。
+ * 它要和左侧文件名完全一致——颜色用 .gaozhi-hashira 的网格色，字体用霞鹜文楷。
+ * 1.0.2 曾在这里写死 `color: var(--gaozhi-text-sub)` 让页码变灰，
+ * 又加了 `font-variant-numeric: tabular-nums`，浏览器为了找「支持等宽数字」的字体会
+ * 把数字回退到系统字体，看着就不是霞鹜文楷了。两者都已在 1.0.3-beta.4 移除。
+ */
 .gaozhi-page-num {
-  font-size: 11px;
   line-height: 1;
-  letter-spacing: 0.04em;
-  color: var(--gaozhi-text-sub, #888);
-  font-variant-numeric: tabular-nums;
 }

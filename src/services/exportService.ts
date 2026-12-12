@@ -92,10 +92,14 @@ export function generateManuscriptHtml(
                 const dialogueClass =
                   config.highlightDialogue && tok?.isDialogue ? ' is-dialogue' : '';
 
-                return `<div class="gaozhi-cell${dialogueClass}">
-                  <span class="gaozhi-char${dashClass}${centerClass}">${charHtml}</span>
-                  ${hangingHtml}
-                </div>`;
+                // 不要在这段里换行缩进：模板里每多一个空格、一个换行，都会原样写进导出文件
+                // 并被乘以「格子数」。140 万字的稿子有 140 万个格子，缩进一度让 HTML 涨到 200MB。
+                // .gaozhi-line / .gaozhi-cell 都是 display:flex，纯空白文本节点不参与排版，去掉是安全的。
+                const charSpan =
+                  charHtml === ''
+                    ? ''
+                    : `<span class="gaozhi-char${dashClass}${centerClass}">${charHtml}</span>`;
+                return `<div class="gaozhi-cell${dialogueClass}">${charSpan}${hangingHtml}</div>`;
               })
               .join('');
 

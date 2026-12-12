@@ -17,21 +17,50 @@ const PARAGRAPH_INDENT = '　　';
 /** 判断某行是否非空 */
 const isContentLine = (line: string): boolean => line.trim() !== '';
 
-/** 是否已有段间空行（连续两个换行） */
+/**
+ * 是否已有段间空行（连续两个换行）。
+ * 宿主传进来的是 document.getText()，CRLF 文件里空行是 `\r\n\r\n`——两个 \n 之间夹着 \r，
+ * 字符类里不带 \r 就匹配不上，CRLF 文件会永远被判成「没有空行」，开关只能加、清不掉。
+ */
 export function hasBlankLineBetweenParagraphs(text: string): boolean {
-  return /\n[ \t　]*\n/.test(text);
+  return /\n[ \t　\r]*\n/.test(text);
+}
+
+/**
+ * CRLF 文件：整理函数只认 LF，进出各转换一次，保证结果仍是纯 CRLF。
+ *
+ * 宿主传进来的是 document.getText()，CRLF 文件里每行末尾都带 \r。
+ * 直接按 \n 切行会把 \r 留在行尾：清除空行时最后那个承载 \n 的空行被过滤掉，
+ * 文件结尾就剩一个孤立的 \r；添加空行时插进去的空行又是不带 \r 的，换行符会混用。
+ */
+function preserveCrlf(text: string, transform: (lf: string) => TextTransformResult): TextTransformResult {
+  if (!text.includes('\r\n')) return transform(text);
+  const result = transform(text.replace(/\r\n/g, '\n'));
+  return result.action === 'none' ? { ...result, text } : { ...result, text: result.text.replace(/\n/g, '\r\n') };
 }
 
 /** 段间空行开关：有则清除，无则每个段落之间插入一个空行 */
 export function toggleBlankLines(text: string): TextTransformResult {
+  return preserveCrlf(text, toggleBlankLinesLf);
+}
+
+function toggleBlankLinesLf(text: string): TextTransformResult {
   if (text.trim() === '') {
     return { text, changed: 0, action: 'none' };
   }
 
   if (hasBlankLineBetweenParagraphs(text)) {
     let removed = 0;
-    const next = text
-      .split('\n')
+    const lines = text.split('\n');
+    // 文件末尾那个换行不是「段间空行」：先把它摘出来，清完再原样补回。
+    // 否则「清除空行」会顺手吃掉 EOF 换行（原文 "…丙段。\n" → 结果 "…丙段。"），
+    // 而且「清除 N 处」的 N 还会把这个换行算进去。
+    let trailingNewlines = 0;
+    while (lines.length > 0 && lines[lines.length - 1].trim() === '') {
+      lines.pop();
+      trailingNewlines++;
+    }
+    const next = lines
       .filter((line) => {
         if (line.trim() === '') {
           removed += 1;
@@ -40,7 +69,11 @@ export function toggleBlankLines(text: string): TextTransformResult {
         return true;
       })
       .join('\n');
-    return { text: next, changed: removed, action: 'remove' };
+    return {
+      text: next + (trailingNewlines > 0 ? '\n' : ''),
+      changed: removed,
+      action: 'remove',
+    };
   }
 
   const lines = text.split('\n');

@@ -244,3 +244,106 @@ describe('末行末格的方向键与点击落点', () => {
     assert.equal(clickOffsetForCell(filler.cells[0], filler, true, text.length), text.length);
   });
 });
+
+describe('悬挂标点上的光标位置', () => {
+  // 1.0.2 的 matchOffsetInLine 只看 cell.token，偏移落在悬挂标点上时一路走到末尾兜底，
+  // 结果是在长稿里光标从第 1 行跳到最后一页。下面几条把新行为钉住。
+  const fullLine = '一二三四五六七八九十甲乙丙丁戊己庚辛壬癸'; // 20 字
+  const tail = Array.from({ length: 40 }, (_, i) => `　　后面的第${i + 1}段。`).join('\n');
+
+  it('偏移落在行末悬挂的句号上时，停在该行末格而不是全文末尾', () => {
+    const text = `${fullLine}。\n${tail}`;
+    const layout = layoutDocument(text, 20, 20);
+    const lastCell = layout.pages[0].lines[0].cells[19];
+    assert.equal(lastCell.hangingTokens[0]?.rawStart, 20, '前置：偏移 20 是悬挂句号');
+
+    assert.deepEqual(rawOffsetToGridCoords(layout, 20), { globalLineIndex: 0, cellIndex: 19 });
+    assert.equal(rawOffsetToGridCoords(layout, 20).globalLineIndex < layout.totalLinesUsed - 1, true);
+  });
+
+  it('中间某一行的悬挂标点也不会把光标甩到末尾', () => {
+    // 第 2 段同样 20 字 + 句号，悬挂在第 2 行；后面还有一大堆段落
+    const text = `第一段很短。\n${fullLine}。\n${tail}`;
+    const layout = layoutDocument(text, 20, 20);
+    const line1 = layout.pages[0].lines[1];
+    const hanging = line1.cells[19].hangingTokens[0];
+    assert.ok(hanging, '前置：第 2 行末格挂着句号');
+    assert.deepEqual(rawOffsetToGridCoords(layout, hanging.rawStart), { globalLineIndex: 1, cellIndex: 19 });
+  });
+
+  it('整篇每个悬挂标点的偏移都换算回它自己那一格', () => {
+    const chars = '一二三四五六七八九十甲乙丙丁戊己庚辛壬癸';
+    const text = Array.from({ length: 25 }, (_, i) => `${chars}${i % 2 ? '。' : '」'}`).join('\n');
+    const layout = layoutDocument(text, 20, 20);
+    let seen = 0;
+    for (const page of layout.pages) {
+      for (const line of page.lines) {
+        for (const cell of line.cells) {
+          for (const t of cell.hangingTokens) {
+            seen++;
+            assert.deepEqual(
+              rawOffsetToGridCoords(layout, t.rawStart),
+              { globalLineIndex: line.globalLineIndex, cellIndex: cell.cellIndex },
+              `偏移 ${t.rawStart}（「${t.char}」）应回到第 ${line.globalLineIndex} 行`
+            );
+          }
+        }
+      }
+    }
+    assert.ok(seen >= 20, `前置：至少有 20 处悬挂标点，实际 ${seen}`);
+  });
+});
+
+describe('回车缩进不叠加 / 全选覆盖文首文末空白（1.0.3-beta.6）', () => {
+  it('段落已有手打缩进时，在行首回车不再补第二串（原来变成四个空格）', () => {
+    assert.equal(insertNewlineAtOffset('　　第二段。', 0, true).newText, '\n　　第二段。');
+    assert.equal(
+      insertNewlineAtOffset('第一段。\n　　第二段。', 5, true).newText,
+      '第一段。\n\n　　第二段。'
+    );
+    // 只有半角缩进时同理
+    assert.equal(insertNewlineAtOffset('  第二段。', 0, true).newText, '\n  第二段。');
+  });
+
+  it('段中 / 段末回车照旧补两个全角空格', () => {
+    assert.equal(insertNewlineAtOffset('第一段。第二段', 4, true).newText, '第一段。\n　　第二段');
+    assert.equal(insertNewlineAtOffset('第一段。', 4, true).newText, '第一段。\n　　');
+    // 光标右边只有一个空格，不算「已有缩进」
+    assert.equal(insertNewlineAtOffset('第一段。 余', 4, true).newText, '第一段。\n　　 余');
+  });
+
+  it('Shift+Enter 与关闭自动缩进时不补', () => {
+    assert.equal(insertNewlineAtOffset('第一段。', 4, true, true).newText, '第一段。\n');
+    assert.equal(insertNewlineAtOffset('第一段。', 4, false).newText, '第一段。\n');
+  });
+
+  it('全选后删除不残留文末换行（原来 "他沿着河岸走。\\n" 全选删掉还剩 "\\n"）', () => {
+    for (const text of ['他沿着河岸走。\n', '他沿着河岸走。\n\n', '他沿着河岸走。']) {
+      const layout = layoutDocument(text, 20, 20);
+      const all = getSelectAllCoords(layout)!;
+      const sel = getSelectedRangeInfo(layout, text, all.anchor, all.focus);
+      assert.equal(text.slice(0, sel.rawStart) + text.slice(sel.rawEnd), '', JSON.stringify(text));
+    }
+  });
+
+  it('全选也覆盖文首的空行', () => {
+    const text = '\n\n他沿着河岸走。\n';
+    const layout = layoutDocument(text, 20, 20);
+    const all = getSelectAllCoords(layout)!;
+    const sel = getSelectedRangeInfo(layout, text, all.anchor, all.focus);
+    assert.equal(sel.rawStart, 0);
+    assert.equal(sel.rawEnd, text.length);
+  });
+
+  it('只选中正文一部分时不扩大范围（不许顺手吃掉相邻段落）', () => {
+    const text = '第一段。\n\n第二段。\n';
+    const layout = layoutDocument(text, 20, 20);
+    const sel = getSelectedRangeInfo(
+      layout,
+      text,
+      { globalLineIndex: 0, cellIndex: 0 },
+      { globalLineIndex: 0, cellIndex: 3 }
+    );
+    assert.equal(text.slice(sel.rawStart, sel.rawEnd), '第一段。');
+  });
+});

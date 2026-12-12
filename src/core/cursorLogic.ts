@@ -73,6 +73,10 @@ export function getSelectedRangeInfo(
 ): SelectedRangeInfo {
   const { start, end } = normalizeSelectionCoords(anchor, focus);
   const selectedTokens: GridCellToken[] = [];
+  // 选区末端的文字偏移。悬挂标点与所在格同居、屏幕上整格都被高亮，所以末格带着悬挂标点时
+  // 终点要算到悬挂标点之后；只取格子里的主字会漏掉它——全选后删除会留下末尾那个标点，
+  // 复制/剪切整行会少一个标点，状态栏「选中 N 字」也少算。
+  let lastEnd = -1;
 
   for (let l = start.globalLineIndex; l <= end.globalLineIndex; l++) {
     const line = lineAt(layout, l);
@@ -87,6 +91,8 @@ export function getSelectedRangeInfo(
       const cell = line.cells[c];
       if (cell?.token) {
         selectedTokens.push(cell.token);
+        const hang = cell.hangingTokens;
+        lastEnd = hang.length > 0 ? hang[hang.length - 1].rawEnd : cell.token.rawEnd;
       }
     }
   }
@@ -104,10 +110,17 @@ export function getSelectedRangeInfo(
   }
 
   const firstTok = selectedTokens[0];
-  const lastTok = selectedTokens[selectedTokens.length - 1];
 
-  const rawStart = firstTok.rawStart;
-  const rawEnd = lastTok.rawEnd;
+  let rawStart = firstTok.rawStart;
+  let rawEnd = lastEnd;
+
+  // 选区从第 1 格起（= 全选）时，把文首的空行、文末的换行也一并算进来。
+  // 原来全选取到「最后一个有字的格子」，于是 "他沿着河岸走。\n" 全选后删掉还剩一个 "\n"，
+  // 全选粘贴新稿也会留下几行空行。文首/文末的空白本来就属于「整篇」，不是正文。
+  if (start.globalLineIndex === 0 && start.cellIndex === 0) {
+    if (text.slice(0, rawStart).trim() === '') rawStart = 0;
+    if (text.slice(rawEnd).trim() === '') rawEnd = text.length;
+  }
 
   return {
     hasMultiSelection,
@@ -150,36 +163,27 @@ export function rawOffsetToGridCoords(
     return { globalLineIndex: 0, cellIndex: 0 };
   }
 
-  for (const line of iterLines(layout)) {
-    if (line.paragraphIndex === -1) {
-      continue;
+  // 原来从第一行线性扫到命中为止，140 万字光标在文末时要扫 8 万行（十几到几十 ms）。
+  // 段落行（下标 < totalLinesUsed）的 lineStartRawOffset 严格递增，且一行只可能命中
+  // [lineStart, 下一行 lineStart) 内的偏移，所以「最后一个 lineStart <= rawOffset 的行」
+  // 是唯一可能命中的行：二分找到它，只检查它一行。都不命中则与原来一样走末尾兜底。
+  // 除「偏移落在悬挂标点上」（见 matchOffsetInLine，1.0.3 有意改为命中所在格）外，
+  // 语义与 v1.0.2 逐偏移一致，由 test/core/referenceParity.test.ts 对照参照实现验证。
+  let lo = 0;
+  let hi = layout.totalLinesUsed - 1;
+  let candidate = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (lineAt(layout, mid)!.lineStartRawOffset <= rawOffset) {
+      candidate = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
     }
-
-    for (const cell of line.cells) {
-      if (cell.token) {
-        if (rawOffset >= cell.token.rawStart && rawOffset < cell.token.rawEnd) {
-          return {
-            globalLineIndex: line.globalLineIndex,
-            cellIndex: cell.cellIndex,
-          };
-        }
-      } else {
-        if (line.isParagraphEnd && rawOffset === line.lineEndRawOffset) {
-          return {
-            globalLineIndex: line.globalLineIndex,
-            cellIndex: cell.cellIndex,
-          };
-        }
-        break;
-      }
-    }
-
-    if (line.isParagraphEnd && rawOffset === line.lineEndRawOffset) {
-      return {
-        globalLineIndex: line.globalLineIndex,
-        cellIndex: line.cells.length - 1,
-      };
-    }
+  }
+  if (candidate >= 0) {
+    const hit = matchOffsetInLine(lineAt(layout, candidate)!, rawOffset);
+    if (hit) return hit;
   }
 
   const lastUsedIdx = Math.max(0, layout.totalLinesUsed - 1);
@@ -189,6 +193,41 @@ export function rawOffsetToGridCoords(
     globalLineIndex: lastLine.globalLineIndex,
     cellIndex: firstEmptyCell ? firstEmptyCell.cellIndex : lastLine.cells.length - 1,
   };
+}
+
+/**
+ * 单行内的命中判断（原线性扫描里每一行做的事，逻辑原样搬出）。
+ *
+ * 悬挂标点（hangingTokens）与所在格同居：偏移落在悬挂标点上时，光标停在该格。
+ * 1.0.2 不处理这种情况，会一路走到末尾兜底——在 140 万字的稿子里就是从第 1 行跳到最后一页。
+ * 这个场景很常见：一行写满 20 字后，行末的句号/逗号被挤成悬挂，光标正好落在它上面
+ * （打完第 20 个字、或从右侧按左方向键都会）。这里是有意修正 1.0.2 的行为。
+ */
+function matchOffsetInLine(line: GaozhiLine, rawOffset: number): GridCursorCoords | null {
+  if (line.paragraphIndex === -1) {
+    return null;
+  }
+  for (const cell of line.cells) {
+    if (cell.token) {
+      if (rawOffset >= cell.token.rawStart && rawOffset < cell.token.rawEnd) {
+        return { globalLineIndex: line.globalLineIndex, cellIndex: cell.cellIndex };
+      }
+      for (const hanging of cell.hangingTokens) {
+        if (rawOffset >= hanging.rawStart && rawOffset < hanging.rawEnd) {
+          return { globalLineIndex: line.globalLineIndex, cellIndex: cell.cellIndex };
+        }
+      }
+    } else {
+      if (line.isParagraphEnd && rawOffset === line.lineEndRawOffset) {
+        return { globalLineIndex: line.globalLineIndex, cellIndex: cell.cellIndex };
+      }
+      break;
+    }
+  }
+  if (line.isParagraphEnd && rawOffset === line.lineEndRawOffset) {
+    return { globalLineIndex: line.globalLineIndex, cellIndex: line.cells.length - 1 };
+  }
+  return null;
 }
 
 /**
@@ -366,12 +405,41 @@ export function insertNewlineAtOffset(
   autoIndent: boolean,
   shiftKey: boolean = false
 ): { newText: string; newOffset: number } {
-  const indent = autoIndent && !shiftKey ? `\n${PARAGRAPH_INDENT}` : '\n';
+  const offset = Math.max(0, Math.min(text.length, rawOffset));
+  // 光标右边紧跟着的就是这行原有的缩进（行首回车、或点在缩进后面回车）：
+  // 再补一串就变成四个空格。作者的缩进是手打的，缩进只该有一份。
+  const followedByIndent = /^[ \t　]{2}/.test(text.slice(offset, offset + 2));
+  const indent = autoIndent && !shiftKey && !followedByIndent ? `\n${PARAGRAPH_INDENT}` : '\n';
   return insertTextAtOffset(text, rawOffset, indent, false);
 }
 
+/** 光标左侧一个字符（码点）的起点：安全地跨过代理对，不复制整段文本 */
+function codepointStartAt(text: string, offset: number): number {
+  if (offset <= 0) return 0;
+  const low = text.charCodeAt(offset - 1);
+  // 低位代理前面紧跟高位代理 → 这是一个代理对，整个删掉（2 个码元）
+  if (low >= 0xdc00 && low <= 0xdfff && offset >= 2) {
+    const high = text.charCodeAt(offset - 2);
+    if (high >= 0xd800 && high <= 0xdbff) return offset - 2;
+  }
+  return offset - 1;
+}
+
+/** 光标右侧一个字符（码点）的终点：同理 */
+function codepointEndAt(text: string, offset: number): number {
+  if (offset >= text.length) return text.length;
+  const high = text.charCodeAt(offset);
+  if (high >= 0xd800 && high <= 0xdbff && offset + 1 < text.length) {
+    const low = text.charCodeAt(offset + 1);
+    if (low >= 0xdc00 && low <= 0xdfff) return offset + 2;
+  }
+  return offset + 1;
+}
+
 /**
- * Backspace による1単位削除処理（サロゲートペア対応）
+ * 退格：删掉光标左侧一个字（码点）。
+ * 原来用 Array.from(text.slice(0, offset)) 再 pop，等于给整段前缀建一个数组：
+ * 140 万字时光标在末尾按一次退格要 70~100ms，现在只读两个码元。
  */
 export function deleteBackwardAtOffset(
   text: string,
@@ -381,18 +449,16 @@ export function deleteBackwardAtOffset(
     return { newText: text, newOffset: 0 };
   }
   const safeOffset = Math.min(text.length, rawOffset);
-  const before = Array.from(text.slice(0, safeOffset));
-  before.pop();
-  const newBefore = before.join('');
-  const after = text.slice(safeOffset);
+  const cut = codepointStartAt(text, safeOffset);
   return {
-    newText: newBefore + after,
-    newOffset: newBefore.length,
+    newText: text.slice(0, cut) + text.slice(safeOffset),
+    newOffset: cut,
   };
 }
 
 /**
  * Delete キーによる後方1単位削除処理（サロゲートペア対応）
+ * 同上：不再把光标之后的整段文本摊成数组。
  */
 export function deleteForwardAtOffset(
   text: string,
@@ -402,11 +468,9 @@ export function deleteForwardAtOffset(
     return { newText: text, newOffset: rawOffset };
   }
   const safeOffset = Math.max(0, rawOffset);
-  const before = text.slice(0, safeOffset);
-  const afterChars = Array.from(text.slice(safeOffset));
-  afterChars.shift();
+  const end = codepointEndAt(text, safeOffset);
   return {
-    newText: before + afterChars.join(''),
+    newText: text.slice(0, safeOffset) + text.slice(end),
     newOffset: safeOffset,
   };
 }

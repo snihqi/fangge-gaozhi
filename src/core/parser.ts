@@ -73,11 +73,27 @@ export function parseLineToTokens(
  * 整篇文档按段落（换行分隔）解析
  */
 export function parseDocument(text: string): ParsedParagraph[] {
-  const paragraphs: ParsedParagraph[] = [];
-  let paragraphIndex = 0;
+  return parseParagraphRange(text, 0, text.length, 0);
+}
 
-  const lines = text.split(/\r?\n/);
-  let searchPos = 0;
+/**
+ * 只解析 text[from, to) 这一段里的段落（偏移仍按全文计），段落号从 firstIndex 起。
+ *
+ * 增量排版用：from 必须是段首（0 或紧跟在 \n 之后），to 必须是段尾——
+ * 即段落正文的结束处，不含其后的换行符（\n 或 \r\n）；to = text.length 时到全文末。
+ * parseDocument 就是 from=0、to=全文长度 的特例，所以两者的切段规则完全相同。
+ */
+export function parseParagraphRange(
+  text: string,
+  from: number,
+  to: number,
+  firstIndex: number
+): ParsedParagraph[] {
+  const paragraphs: ParsedParagraph[] = [];
+  let paragraphIndex = firstIndex;
+
+  const lines = text.slice(from, to).split(/\r?\n/);
+  let searchPos = from;
 
   for (const line of lines) {
     const lineStart = searchPos;

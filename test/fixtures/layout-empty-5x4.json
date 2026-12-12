@@ -1,0 +1,15 @@
+{
+"meta": {"case":"empty","charsPerLine":5,"linesPerPage":4,"textLength":0,"totalPages":1,"totalLinesUsed":1},
+"paragraphs": [
+[0,0,0,"",[]]
+],
+"pages": [
+[0,0,4]
+],
+"lines": [
+[0,0,0,0,0,0,1,0,0,[[0,null,[],0],[1,null,[],0],[2,null,[],0],[3,null,[],0],[4,null,[],0]]],
+[0,1,1,0,1,-1,0,0,0,[[0,null,[],0],[1,null,[],0],[2,null,[],0],[3,null,[],0],[4,null,[],0]]],
+[0,2,2,0,2,-1,0,0,0,[[0,null,[],0],[1,null,[],0],[2,null,[],0],[3,null,[],0],[4,null,[],0]]],
+[0,3,3,0,3,-1,0,0,0,[[0,null,[],0],[1,null,[],0],[2,null,[],0],[3,null,[],0],[4,null,[],0]]]
+]
+}

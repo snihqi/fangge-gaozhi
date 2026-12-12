@@ -88,3 +88,25 @@ describe('首行缩进开关', () => {
     assert.equal(hasParagraphIndent('甲。\n乙。'), false);
   });
 });
+
+describe('段间空行清除：不吃文件末尾的换行（1.0.3-beta.6）', () => {
+  it('原文以换行结尾时，清除后仍以一个换行结尾', () => {
+    const r = toggleBlankLines('甲段。\n\n乙段。\n\n丙段。\n');
+    assert.equal(r.action, 'remove');
+    assert.equal(r.text, '甲段。\n乙段。\n丙段。\n');
+    assert.equal(r.changed, 2, '「清除 N 处」不该把 EOF 换行算进去');
+  });
+
+  it('原文不以换行结尾时，结果也不补', () => {
+    assert.equal(toggleBlankLines('甲段。\n\n乙段。').text, '甲段。\n乙段。');
+  });
+
+  it('末尾有多个空行时收敛成一个换行', () => {
+    assert.equal(toggleBlankLines('甲。\n\n乙。\n\n\n').text, '甲。\n乙。\n');
+  });
+
+  it('带尾换行的稿子：加空行再清除能回到原文', () => {
+    const src = '甲。\n乙。\n';
+    assert.equal(toggleBlankLines(toggleBlankLines(src).text).text, src);
+  });
+});

@@ -165,6 +165,18 @@ export function activate(context: vscode.ExtensionContext): void {
     return Boolean(folderEnabled && root && isInsideFolder(doc.fileName, root));
   };
 
+  /**
+   * 这个文件会不会出现在原稿树里（决定保存后要不要刷新树）。
+   * 判据与 manuscriptTreeProvider.getChildren 的收录规则对齐：
+   * 已启用文件夹内的 .txt，以及（开了 includeMarkdown 时的）.md。
+   */
+  const isManuscriptInTree = (doc: vscode.TextDocument): boolean => {
+    if (doc.uri.scheme !== 'file' || !isManuscriptFileName(doc.fileName)) return false;
+    if (path.extname(doc.fileName).toLowerCase() === '.md' && !includeMarkdownFiles()) return false;
+    const root = getPrimaryWorkspaceRoot();
+    return Boolean(root && isInsideFolder(doc.fileName, root));
+  };
+
   const backupNow = (doc: vscode.TextDocument, forceNewSnapshot = false) => {
     const key = doc.uri.toString();
     const timer = backupTimers.get(key);
@@ -559,17 +571,9 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
-  editorProvider = new GaozhiEditorProvider(
-    context,
-    handleDocumentUpdated,
-    (doc, format) => {
-      if (format === 'combined') {
-        void exportCombinedProject();
-      } else {
-        void exportSingleDocument(doc);
-      }
-    }
-  );
+  // 导出只有两条入口：状态栏点击与命令（原来还有一条 webview → 宿主的 REQUEST_EXPORT，
+  // webview 从来没发过，已连同构造参数一起删掉）
+  editorProvider = new GaozhiEditorProvider(context, handleDocumentUpdated);
 
   editorProvider.onSelectionStats = (chars) => statusBar.setSelectionChars(chars);
 
@@ -771,7 +775,11 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
       if (backupTimers.has(doc.uri.toString())) backupNow(doc);
-      treeProvider.refresh();
+      // 只有「会出现在原稿树里的文件」保存时才刷新。
+      // 原来保存任何文档（.ts、settings.json、README）都把整个树重读重算一遍：
+      // 每次刷新同步读盘并统计全部稿件，300 万字约 218ms，扩展宿主线程直接卡住。
+      // .txt / .md 的新增与删除另有 fileSystemWatcher 兜着，不会漏掉。
+      if (isManuscriptInTree(doc)) treeProvider.refresh();
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('gaozhi.charsPerLine') || e.affectsConfiguration('gaozhi.linesPerPage')) {

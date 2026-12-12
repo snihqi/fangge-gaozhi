@@ -101,8 +101,8 @@ function render(root: HTMLElement, msg: CompareHostToWebviewMessage): void {
   const right = createPane(body, 'right', msg.right, diff.right.size, msg.config);
 
   const origin = { globalLineIndex: 0, cellIndex: 0 };
-  left.renderer.render(layouts.left, msg.config, origin, null, msg.fileName, { readOnly: true, changedParagraphs: diff.left });
-  right.renderer.render(layouts.right, msg.config, origin, null, msg.fileName, { readOnly: true, changedParagraphs: diff.right });
+  left.renderer.render(layouts.left, msg.config, origin, msg.fileName, { readOnly: true, changedParagraphs: diff.left });
+  right.renderer.render(layouts.right, msg.config, origin, msg.fileName, { readOnly: true, changedParagraphs: diff.right });
 
   linkScroll(left.renderer.getViewportElement(), right.renderer.getViewportElement());
 

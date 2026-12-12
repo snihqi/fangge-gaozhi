@@ -224,45 +224,54 @@ export function* iterLines(layout: DocumentLayoutResult): Generator<GaozhiLine> 
   for (const page of layout.pages) yield* page.lines;
 }
 
+/** 版式参数规整（layoutDocument 与增量排版共用，保证两边夹取规则相同） */
+export function normalizeGrid(
+  charsPerLine: number,
+  linesPerPage: number
+): { charsPerLine: number; linesPerPage: number } {
+  return {
+    charsPerLine: Math.max(5, Math.min(100, Math.floor(charsPerLine || 20))),
+    linesPerPage: Math.max(4, Math.min(100, Math.floor(linesPerPage || 20))),
+  };
+}
+
+/** 段落行 → 带页码/页内行号的行（按 globalLineIndex 定位） */
+export function placeLine(
+  raw: Omit<GaozhiLine, 'pageIndex' | 'lineIndexInPage'>,
+  linesPerPage: number
+): GaozhiLine {
+  const g = raw.globalLineIndex;
+  return {
+    ...raw,
+    pageIndex: Math.floor(g / linesPerPage),
+    lineIndexInPage: g % linesPerPage,
+  };
+}
+
 /**
- * ドキュメント全体を原稿用紙のページ（charsPerLine × linesPerPage）に割り付ける
+ * 把已排好的段落行（lines[i].globalLineIndex === i）装进页，末页不足的部分补空白行。
+ * 空白行的偏移取 docEndOffset（全文长度），所以每次文本长度变了都要重新补。
  */
-export function layoutDocument(
-  text: string,
-  charsPerLine: number = 20,
-  linesPerPage: number = 20
-): DocumentLayoutResult {
-  const safeCharsPerLine = Math.max(5, Math.min(100, Math.floor(charsPerLine || 20)));
-  const safeLinesPerPage = Math.max(4, Math.min(100, Math.floor(linesPerPage || 20)));
-
-  const paragraphs = parseDocument(text);
-  const rawLines: Omit<GaozhiLine, 'pageIndex' | 'lineIndexInPage'>[] = [];
-
-  for (const para of paragraphs) {
-    const paraLines = layoutParagraph(para, safeCharsPerLine, rawLines.length);
-    rawLines.push(...paraLines);
-  }
-
-  const totalLinesUsed = rawLines.length;
-  const totalPages = Math.max(1, Math.ceil(totalLinesUsed / safeLinesPerPage));
+export function paginate(
+  lines: GaozhiLine[],
+  charsPerLine: number,
+  linesPerPage: number,
+  docEndOffset: number
+): GaozhiPageLayout[] {
+  const totalPages = Math.max(1, Math.ceil(lines.length / linesPerPage));
   const pages: GaozhiPageLayout[] = [];
-  const docEndOffset = text.length;
 
   for (let p = 0; p < totalPages; p++) {
     const pageLines: GaozhiLine[] = [];
-    for (let l = 0; l < safeLinesPerPage; l++) {
-      const globalIdx = p * safeLinesPerPage + l;
-      const existing = rawLines[globalIdx];
+    for (let l = 0; l < linesPerPage; l++) {
+      const globalIdx = p * linesPerPage + l;
+      const existing = lines[globalIdx];
       if (existing) {
-        pageLines.push({
-          ...existing,
-          pageIndex: p,
-          lineIndexInPage: l,
-        });
+        pageLines.push(existing);
       } else {
         // 未入力の余白行（原稿用紙の空マスとして常時描画する）
         const emptyCells: GaozhiCell[] = [];
-        for (let c = 0; c < safeCharsPerLine; c++) {
+        for (let c = 0; c < charsPerLine; c++) {
           emptyCells.push({
             cellIndex: c,
             token: null,
@@ -287,11 +296,40 @@ export function layoutDocument(
       lines: pageLines,
     });
   }
+  return pages;
+}
+
+/**
+ * ドキュメント全体を原稿用紙のページ（charsPerLine × linesPerPage）に割り付ける
+ */
+export function layoutDocument(
+  text: string,
+  charsPerLine: number = 20,
+  linesPerPage: number = 20
+): DocumentLayoutResult {
+  const { charsPerLine: safeCharsPerLine, linesPerPage: safeLinesPerPage } = normalizeGrid(
+    charsPerLine,
+    linesPerPage
+  );
+
+  const paragraphs = parseDocument(text);
+  const rawLines: Omit<GaozhiLine, 'pageIndex' | 'lineIndexInPage'>[] = [];
+
+  for (const para of paragraphs) {
+    const paraLines = layoutParagraph(para, safeCharsPerLine, rawLines.length);
+    // 不用 push(...paraLines)：单段行数超过约 11 万时，展开出来的实参个数会超过引擎上限，
+    // 抛 RangeError: Maximum call stack size exceeded（整篇没有换行的长稿、每行 5 格时约 50 万字即触发）
+    for (let i = 0; i < paraLines.length; i++) rawLines.push(paraLines[i]);
+  }
+
+  const totalLinesUsed = rawLines.length;
+  const lines = rawLines.map((raw) => placeLine(raw, safeLinesPerPage));
+  const pages = paginate(lines, safeCharsPerLine, safeLinesPerPage, text.length);
 
   return {
     pages,
     totalLinesUsed,
-    totalPages,
+    totalPages: pages.length,
     paragraphs,
   };
 }

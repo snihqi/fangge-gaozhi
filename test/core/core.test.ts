@@ -140,6 +140,15 @@ describe('LayoutEngine（格子排版・中文标点禁则）', () => {
     assert.equal(layout.pages[0].lines[0].cells.length, 20);
     assert.equal(layout.pages[0].lines[0].cells[0].token, null);
   });
+
+  it('超长单段落不崩（原来 rawLines.push(...) 在 11 万行时抛 RangeError）', () => {
+    // 整篇没有换行、每行 5 格：55 万字 = 11 万行，正好越过数组展开的实参上限
+    const chars = 550000;
+    const layout = layoutDocument('字'.repeat(chars), 5, 20);
+    assert.equal(layout.paragraphs.length, 1);
+    assert.equal(layout.totalLinesUsed, chars / 5);
+    assert.equal(layout.totalPages, Math.ceil(chars / 5 / 20));
+  });
 });
 
 describe('ManuscriptCounter（字数・页数统计）', () => {

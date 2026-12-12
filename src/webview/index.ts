@@ -12,6 +12,8 @@ import {
   rawOffsetToGridCoords,
 } from '../core/cursorLogic';
 import { DocumentLayoutResult, layoutDocument } from '../core/layoutEngine';
+import { IncrementalLayout } from '../core/incrementalLayout';
+import { EditPayload, EditSyncClient } from '../core/editSync';
 import {
   buildCssVariables,
   DEFAULT_GAOZHI_CONFIG,
@@ -42,11 +44,40 @@ function readInjectedConfig(): Partial<GaozhiConfig> | null {
   return injected as Partial<GaozhiConfig>;
 }
 
+/**
+ * 诊断（不可见、不影响行为）：最近 200 次按键的本地处理耗时与宿主往返耗时。
+ * 查看：命令面板「Developer: Open Webview Developer Tools」→ 控制台输入 __gaozhiPerf.summary()
+ *   keystroke = 一次按键在 webview 主线程上的同步处理（排版 + 光标 + 渲染/重排 + 发消息）
+ *   roundtrip = 编辑从发出到收到宿主确认（webview → 宿主 → webview）
+ */
+const PERF_KEEP = 200;
+const gaozhiPerf = {
+  keystroke: [] as number[],
+  roundtrip: [] as number[],
+  record(kind: 'keystroke' | 'roundtrip', ms: number): void {
+    const list = this[kind];
+    list.push(ms);
+    if (list.length > PERF_KEEP) list.shift();
+  },
+  summary(): Record<string, string> {
+    const fmt = (a: number[]) => {
+      if (!a.length) return '（暂无）';
+      const s = [...a].sort((x, y) => x - y);
+      const q = (p: number) => s[Math.min(s.length - 1, Math.floor(s.length * p))].toFixed(1);
+      return `${a.length} 次｜中位 ${q(0.5)} ms｜P90 ${q(0.9)} ms｜最慢 ${s[s.length - 1].toFixed(1)} ms`;
+    };
+    return { keystroke: fmt(this.keystroke), roundtrip: fmt(this.roundtrip) };
+  },
+};
+(window as unknown as { __gaozhiPerf: typeof gaozhiPerf }).__gaozhiPerf = gaozhiPerf;
+
 class GaozhiWebviewApp {
   private readonly vscode = acquireVsCodeApi();
   private text: string = '';
-  private version: number = 0;
-  private pendingEdit: string | null = null;
+  /** 与宿主的编辑同步（宿主文本 / 版本号 / 在途请求），见 core/editSync.ts */
+  private readonly sync = new EditSyncClient();
+  /** 诊断用：在途编辑的发出时刻 */
+  private editSentAt: { id: number; at: number } | undefined;
   private fileName: string = '未命名';
   private config: GaozhiConfig = sanitizeGaozhiConfig({
     ...DEFAULT_GAOZHI_CONFIG,
@@ -58,9 +89,7 @@ class GaozhiWebviewApp {
   private findIndex = 0;
   private lastSelectionChars: number | null = null;
   private selectionStatsTimer: ReturnType<typeof setTimeout> | undefined;
-  private layoutText: string | undefined;
-  private layoutCharsPerLine = 0;
-  private layoutLinesPerPage = 0;
+  private readonly layoutEngine = new IncrementalLayout();
   /** zoom=0（适应窗口）时按视口算出的实际倍率 */
   private fitZoom = 1;
   private fitResizeObserver: ResizeObserver | undefined;
@@ -338,7 +367,7 @@ class GaozhiWebviewApp {
     switch (msg.type) {
       case 'INIT_DOCUMENT': {
         this.text = msg.text;
-        this.version = msg.version;
+        this.sync.init(msg.text, msg.version);
         this.fileName = msg.fileName;
         this.config = msg.config;
         this.selectionAnchorCoords = null;
@@ -355,36 +384,40 @@ class GaozhiWebviewApp {
         break;
       }
       case 'DOCUMENT_CHANGED': {
-        if (msg.text !== this.text) {
-          if (this.pendingEdit !== null) {
+        const outcome = this.sync.documentChanged(msg, this.text);
+        if (outcome.kind === 'adopt') {
+          if (outcome.conflict) {
             this.vscode.postMessage({ type: 'PRESERVE_CONFLICT', text: this.text });
-            this.pendingEdit = null;
           }
           this.text = msg.text;
-          this.version = msg.version;
           this.selectionAnchorCoords = null;
           this.cursorRawOffset = Math.min(this.cursorRawOffset, this.text.length);
           // 整理/还原等外部改动：保住阅读位置，别把视图拽到光标页
           this.refreshPreservingViewport(true);
-        } else this.version = msg.version;
+        }
         break;
       }
       case 'EDIT_RESULT': {
-        if (this.pendingEdit === null) break;
-        const sent = this.pendingEdit;
-        this.pendingEdit = null;
-        if (!msg.accepted || msg.text !== sent) {
-          this.vscode.postMessage({ type: 'PRESERVE_CONFLICT', text: this.text });
-          this.text = msg.text;
-          this.version = msg.version;
+        if (this.editSentAt?.id === msg.id) {
+          gaozhiPerf.record('roundtrip', performance.now() - this.editSentAt.at);
+          this.editSentAt = undefined;
+        }
+        const outcome = this.sync.editResult(msg, this.text);
+        if (outcome.kind === 'ignored') break;
+        if (outcome.kind === 'conflict') {
+          // 本地与宿主确有不同才需要保全；两边恰好相同时不再弹出冲突文档
+          if (outcome.preserve) {
+            this.vscode.postMessage({ type: 'PRESERVE_CONFLICT', text: this.text });
+          }
+          this.text = outcome.hostText;
           // 全文被宿主换掉：和 DOCUMENT_CHANGED 一样要折叠选区（铁律 9），且不能抢查找条的焦点
           this.selectionAnchorCoords = null;
           this.cursorRawOffset = Math.min(this.cursorRawOffset, this.text.length);
           this.refreshLayout(!this.isFindBarFocused(), true);
           break;
         }
-        this.version = msg.version;
-        if (this.text !== sent) this.sendPendingEdit();
+        // 在途期间本地又改了字：把累计改动一次发出
+        this.postEdit(outcome.next);
         break;
       }
       case 'CONFIG_CHANGED': {
@@ -418,13 +451,16 @@ class GaozhiWebviewApp {
     newCursorOffset: number,
     focusInput: boolean = true
   ): void {
+    const started = performance.now();
     this.text = newText;
     this.cursorRawOffset = newCursorOffset;
     // 程序化改字（替换、整理等）必须折叠选区：否则锚点还停在点击处，
     // 光标每次跳到下一处匹配，就会画出一段"跟着走"的选区虚线框
     this.selectionAnchorCoords = null;
     this.refreshLayout(focusInput, true);
-    if (this.pendingEdit === null) this.sendPendingEdit();
+    // 有在途请求时 localEdited 返回 null：等结果回来再把累计改动一次发出
+    this.postEdit(this.sync.localEdited(this.text));
+    gaozhiPerf.record('keystroke', performance.now() - started);
   }
 
   /**
@@ -443,9 +479,11 @@ class GaozhiWebviewApp {
     this.inputController.positionAtCell(this.sheetRenderer.getActiveCellElement());
   }
 
-  private sendPendingEdit(): void {
-    this.pendingEdit = this.text;
-    this.vscode.postMessage({ type: 'EDIT_TEXT', text: this.text, version: this.version });
+  /** 只把改动片段发给宿主（不再是全文） */
+  private postEdit(edit: EditPayload | null): void {
+    if (!edit) return;
+    this.editSentAt = { id: edit.id, at: performance.now() };
+    this.vscode.postMessage({ type: 'EDIT_TEXT', ...edit });
   }
 
   /** 光标出了视口就滚回来，并把 textarea 对到当前格、保证它拿着焦点 */
@@ -481,17 +519,13 @@ class GaozhiWebviewApp {
   }
 
   private refreshLayout(focusInput: boolean, recomputeCoordsFromOffset: boolean = false): void {
-    // 文字与版式分开比：原来每次拼 `${cpl}:${lpp}:${text}` 都要复制一份整篇文本
-    if (
-      this.text !== this.layoutText ||
-      this.config.charsPerLine !== this.layoutCharsPerLine ||
-      this.config.linesPerPage !== this.layoutLinesPerPage
-    ) {
-      this.layout = layoutDocument(this.text, this.config.charsPerLine, this.config.linesPerPage);
-      this.layoutText = this.text;
-      this.layoutCharsPerLine = this.config.charsPerLine;
-      this.layoutLinesPerPage = this.config.linesPerPage;
-    }
+    // 增量排版：只重排改动的段落；文本与版式都没变时直接返回上次结果。
+    // 注意它会原地修改上一次的布局对象——这里与 GaozhiPage 都只持有最新一次的结果。
+    this.layout = this.layoutEngine.update(
+      this.text,
+      this.config.charsPerLine,
+      this.config.linesPerPage
+    );
     if (recomputeCoordsFromOffset) {
       this.cursorCoords = rawOffsetToGridCoords(this.layout, this.cursorRawOffset);
     }
@@ -500,7 +534,6 @@ class GaozhiWebviewApp {
       this.layout,
       this.config,
       this.cursorCoords,
-      this.selectionAnchorCoords,
       this.fileName
     );
     // 未重建的页面不会带最新光标/选区，这里统一再刷一遍（只改类，不动 DOM）
