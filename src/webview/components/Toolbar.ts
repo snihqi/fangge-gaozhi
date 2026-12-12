@@ -10,6 +10,10 @@ import {
   GridColorTheme,
   WritingMode,
 } from '../../core/theme';
+import { closeOtherMenus, registerMenu } from './menuRegistry';
+
+/** 构建时由 esbuild 注入（见 esbuild.js 的 define） */
+declare const __APP_VERSION__: string;
 import { SelectMenu } from './SelectMenu';
 
 export interface ToolbarCallbacks {
@@ -31,6 +35,7 @@ export class EditorToolbar {
   private fontMenu!: SelectMenu;
   private zoomMenu!: SelectMenu;
   private clockEl!: HTMLElement;
+  private cleanupMenu?: HTMLElement;
   private pomodoroEl!: HTMLButtonElement;
   private pomodoroMode: 'focus' | 'break' = 'focus';
   private focusSeconds = POMODORO_FOCUS_SECONDS;
@@ -49,6 +54,8 @@ export class EditorToolbar {
     this.buildDom();
     container.appendChild(this.root);
     this.startClock();
+
+
   }
 
   private buildDom(): void {
@@ -173,7 +180,7 @@ export class EditorToolbar {
     toggle.type = 'button';
     toggle.className = 'gaozhi-btn gaozhi-menu-toggle';
     toggle.textContent = '整理 ▾';
-    toggle.title = '文本整理：引号转换 / 段间空行 / 首行缩进（都是开关，再点一次还原）';
+    toggle.title = `文本整理：引号转换 / 段间空行 / 首行缩进（都是开关，再点一次还原）· v${__APP_VERSION__}`;
 
     const list = document.createElement('div');
     list.className = 'gaozhi-menu-list';
@@ -215,29 +222,23 @@ export class EditorToolbar {
 
     toggle.addEventListener('click', (event) => {
       event.stopPropagation();
-      menu.classList.toggle('is-open');
+      const willOpen = !menu.classList.contains('is-open');
+      if (willOpen) {
+        closeOtherMenus(menu); // 与其它下拉互斥
+      }
+      menu.classList.toggle('is-open', willOpen);
     });
+    this.cleanupMenu = menu;
+    registerMenu(menu, () => this.closeCleanupMenu());
 
-    // 点别处或按 Esc 收起
-    const closeOnOutside = (event: MouseEvent) => {
-      if (!menu.contains(event.target as Node)) {
-        this.closeCleanupMenu();
-      }
-    };
-    const closeOnEsc = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        this.closeCleanupMenu();
-      }
-    };
-    document.addEventListener('click', closeOnOutside);
-    document.addEventListener('keydown', closeOnEsc);
 
     menu.append(toggle, list);
     return menu;
   }
 
   private closeCleanupMenu(): void {
-    this.root.querySelector('.gaozhi-menu')?.classList.remove('is-open');
+    // 必须用保存的引用：顶栏里有五个 .gaozhi-menu，querySelector 会拿到第一个（方向）
+    this.cleanupMenu?.classList.remove('is-open');
   }
 
   // ── 当前时间 ──

@@ -1,4 +1,5 @@
 const esbuild = require('esbuild');
+const pkg = require('./package.json');
 const fs = require('fs');
 const path = require('path');
 
@@ -28,6 +29,7 @@ async function main() {
     mainFields: ['module', 'main'],
     outfile: 'dist/extension.js',
     external: ['vscode'],
+    define: { __APP_VERSION__: JSON.stringify(pkg.version) },
     logLevel: 'info',
   });
 
@@ -40,6 +42,7 @@ async function main() {
     sourcesContent: false,
     platform: 'browser',
     outfile: 'dist/webview.js',
+    define: { __APP_VERSION__: JSON.stringify(pkg.version) },
     logLevel: 'info',
   });
 
@@ -52,6 +55,7 @@ async function main() {
     sourcesContent: false,
     platform: 'browser',
     outfile: 'dist/compare.js',
+    define: { __APP_VERSION__: JSON.stringify(pkg.version) },
     logLevel: 'info',
   });
 

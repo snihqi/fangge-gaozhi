@@ -8,6 +8,8 @@
  * 交互：点击展开 / 再点收起；点外面或按 Esc 收起；上下键在选项间移动；Enter 选中。
  */
 
+import { closeOtherMenus, registerMenu } from './menuRegistry';
+
 export interface SelectOption {
   value: string;
   label: string;
@@ -40,8 +42,12 @@ export class SelectMenu {
     }
     this.toggle.addEventListener('click', (event) => {
       event.stopPropagation();
-      this.el.classList.toggle('is-open');
-      if (this.el.classList.contains('is-open')) {
+      const willOpen = !this.el.classList.contains('is-open');
+      if (willOpen) {
+        closeOtherMenus(this.el); // 一次只允许一个菜单展开
+      }
+      this.el.classList.toggle('is-open', willOpen);
+      if (willOpen) {
         this.focusSelected();
       }
     });
@@ -53,11 +59,7 @@ export class SelectMenu {
     this.el.append(this.toggle, this.list);
     this.render();
 
-    document.addEventListener('click', (event) => {
-      if (!this.el.contains(event.target as Node)) {
-        this.el.classList.remove('is-open');
-      }
-    });
+    registerMenu(this.el, () => this.close());
     this.el.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') {
         this.close();
