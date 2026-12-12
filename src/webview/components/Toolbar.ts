@@ -18,6 +18,8 @@ import { SelectMenu } from './SelectMenu';
 
 export interface ToolbarCallbacks {
   onConfigChange: (partial: Partial<GaozhiConfig>) => void;
+  /** 工具栏操作结束后把焦点交回稿纸（否则点完下拉/按钮就打不了字） */
+  onRequestEditorFocus: () => void;
   onNotify: (message: string) => void;
   onToggleQuotes: () => void;
   onToggleBlankLines: () => void;
@@ -72,7 +74,10 @@ export class EditorToolbar {
         { value: 'horizontal-tb', label: '横排' },
       ],
       'vertical-rl',
-      (value) => this.callbacks.onConfigChange({ writingMode: value as WritingMode }),
+      (value) => {
+        this.callbacks.onConfigChange({ writingMode: value as WritingMode });
+        this.callbacks.onRequestEditorFocus();
+      },
       '书写方向'
     );
     modeGroup.appendChild(this.modeMenu.el);
@@ -90,7 +95,10 @@ export class EditorToolbar {
         { value: 'dark', label: GRID_COLOR_NAMES.dark },
       ],
       'solarized',
-      (value) => this.callbacks.onConfigChange({ gridColor: value as GridColorTheme }),
+      (value) => {
+        this.callbacks.onConfigChange({ gridColor: value as GridColorTheme });
+        this.callbacks.onRequestEditorFocus();
+      },
       '格线配色（暖沙 / 竹影 / 枫笺 / 夜墨）'
     );
     colorGroup.appendChild(this.colorMenu.el);
@@ -106,7 +114,10 @@ export class EditorToolbar {
         { value: 'lakeus', label: '远星夜行' },
       ],
       'wenkai',
-      (value) => this.callbacks.onConfigChange({ bodyFont: value as BodyFont }),
+      (value) => {
+        this.callbacks.onConfigChange({ bodyFont: value as BodyFont });
+        this.callbacks.onRequestEditorFocus();
+      },
       '正文字体'
     );
     fontGroup.appendChild(this.fontMenu.el);
@@ -126,7 +137,10 @@ export class EditorToolbar {
         { value: '2', label: '200%' },
       ],
       '1',
-      (value) => this.callbacks.onConfigChange({ zoom: Number(value) }),
+      (value) => {
+        this.callbacks.onConfigChange({ zoom: Number(value) });
+        this.callbacks.onRequestEditorFocus();
+      },
       '页面缩放'
     );
     zoomGroup.appendChild(this.zoomMenu.el);
@@ -189,17 +203,26 @@ export class EditorToolbar {
       {
         label: '引号转换',
         hint: '西式 “”‘’ ⇄ 直角 「」『』',
-        run: () => this.callbacks.onToggleQuotes(),
+        run: () => {
+          this.callbacks.onToggleQuotes();
+          this.callbacks.onRequestEditorFocus();
+        },
       },
       {
         label: '段间空行',
         hint: '有则清除，无则每段之间加一空行',
-        run: () => this.callbacks.onToggleBlankLines(),
+        run: () => {
+          this.callbacks.onToggleBlankLines();
+          this.callbacks.onRequestEditorFocus();
+        },
       },
       {
         label: '首行缩进',
         hint: '有则清除，无则每段补两个全角空格',
-        run: () => this.callbacks.onToggleIndent(),
+        run: () => {
+          this.callbacks.onToggleIndent();
+          this.callbacks.onRequestEditorFocus();
+        },
       },
     ];
 

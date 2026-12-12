@@ -6,7 +6,7 @@
 import { layoutDocument } from '../core/layoutEngine';
 import { countManuscript } from '../core/counter';
 import { getDisplayChar } from '../core/quoteMapping';
-import { needsDashRotate } from '../core/punctFallback';
+import { needsDashRotate, needsInkCenter } from '../core/punctFallback';
 import { buildCssVariables, GaozhiConfig, sanitizeGaozhiConfig } from '../core/theme';
 
 function escapeHtml(str: string): string {
@@ -18,17 +18,38 @@ function escapeHtml(str: string): string {
     .replace(/'/g, '&#39;');
 }
 
+export interface HtmlExportOptions {
+  /** 正文字体的 data URI（woff2 base64）。传入后会内嵌进 HTML，任何机器打开都是这个字体 */
+  fontDataUri?: string;
+  /** 内嵌字体对应的 CSS 字体族名（需与主题里的 bodyFont 栈首项一致） */
+  fontFamily?: string;
+  /** 导出用的版本号，写进 HTML 注释与页头，便于确认用了哪一版 */
+  version?: string;
+}
+
 export function generateManuscriptHtml(
   title: string,
   text: string,
-  rawConfig: GaozhiConfig
+  rawConfig: GaozhiConfig,
+  options: HtmlExportOptions = {}
 ): string {
   // 設定値はワークスペースから任意に書き換えられるため、HTML に埋め込む前に必ず正規化する
   // 导出始终按 100% 输出，缩放只影响编辑器里的显示
+  // 字体跟随编辑器里的选择（霞鹜 / 远星），由调用方决定内嵌哪一款
   const config = { ...sanitizeGaozhiConfig(rawConfig), zoom: 1 };
   const layout = layoutDocument(text, config.charsPerLine, config.linesPerPage);
   const stats = countManuscript(text, config.charsPerLine, config.linesPerPage);
+  const version = options.version ?? 'unknown';
   const cssVars = buildCssVariables(config);
+  const fontFace = options.fontDataUri
+    ? `@font-face {
+        font-family: "${options.fontFamily ?? 'Gaozhi WenKai Mono'}";
+        src: url("${options.fontDataUri}") format("woff2");
+        font-weight: normal;
+        font-style: normal;
+        font-display: swap;
+      }`
+    : '';
   const halfLines = Math.floor(config.linesPerPage / 2);
 
   const pagesHtml = layout.pages
@@ -48,6 +69,10 @@ export function generateManuscriptHtml(
                   config.writingMode === 'vertical-rl' && displayChar && needsDashRotate(displayChar)
                     ? ' gaozhi-char--dash'
                     : '';
+                const centerClass =
+                  config.writingMode === 'vertical-rl' && displayChar && needsInkCenter(displayChar)
+                    ? ' gaozhi-char--center'
+                    : '';
                 const hangChars = cell.hangingTokens.map((h) =>
                   getDisplayChar(h.char, config.writingMode)
                 );
@@ -56,15 +81,19 @@ export function generateManuscriptHtml(
                   config.writingMode === 'vertical-rl' && hangText && needsDashRotate(hangText)
                     ? ' gaozhi-char--dash'
                     : '';
+                const hangCenter =
+                  config.writingMode === 'vertical-rl' && hangChars.length > 0 && hangChars.every(needsInkCenter)
+                    ? ' gaozhi-char--center'
+                    : '';
                 const hangingHtml =
                   cell.hangingTokens.length > 0
-                    ? `<span class="gaozhi-hanging${hangDash}">${escapeHtml(hangText)}</span>`
+                    ? `<span class="gaozhi-hanging${hangDash}${hangCenter}">${escapeHtml(hangText)}</span>`
                     : '';
                 const dialogueClass =
                   config.highlightDialogue && tok?.isDialogue ? ' is-dialogue' : '';
 
                 return `<div class="gaozhi-cell${dialogueClass}">
-                  <span class="gaozhi-char${dashClass}">${charHtml}</span>
+                  <span class="gaozhi-char${dashClass}${centerClass}">${charHtml}</span>
                   ${hangingHtml}
                 </div>`;
               })
@@ -91,11 +120,13 @@ export function generateManuscriptHtml(
     .join('\n');
 
   return `<!DOCTYPE html>
+<!-- gaozhi-export v${version} -->
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <title>${escapeHtml(title)} - 稿纸导出</title>
   <style>
+    ${fontFace}
     :root {
       ${cssVars}
     }
@@ -191,9 +222,23 @@ export function generateManuscriptHtml(
       font-size: var(--gaozhi-cell-font-size);
       border: 0.5px solid var(--gaozhi-grid-sub);
     }
+    .gaozhi-char {
+      line-height: 1;
+    }
+    /* 导出时网格由 flex 排好，字形不需要竖排模式：
+       用 vertical-rl 会让字形在部分浏览器里偏离格心，这里统一按水平字形居中摆放 */
     .gaozhi-sheet-page[data-mode="vertical-rl"] .gaozhi-char {
-      writing-mode: vertical-rl;
-      text-orientation: upright;
+      writing-mode: horizontal-tb;
+      text-orientation: mixed;
+    }
+    /* 竖排标点：改为水平排布，再由脚本实测墨迹对到格心（与编辑器同一套逻辑） */
+    .gaozhi-sheet-page[data-mode="vertical-rl"] .gaozhi-char--center {
+      writing-mode: horizontal-tb;
+      text-orientation: mixed;
+    }
+    .gaozhi-sheet-page[data-mode="vertical-rl"] .gaozhi-hanging.gaozhi-char--center {
+      writing-mode: horizontal-tb;
+      text-orientation: mixed;
     }
     .gaozhi-sheet-page[data-mode="vertical-rl"] .gaozhi-char--dash {
       display: inline-block;
@@ -292,6 +337,38 @@ export function generateManuscriptHtml(
   <main class="gaozhi-pages-container">
     ${pagesHtml}
   </main>
+
+  <script>
+    // 竖排标点墨迹校准：用 Canvas 量「标点」与参考汉字「国」的墨迹中心差，平移到格心。
+    // 与编辑器运行时同一套算法，导出文件独立可用。
+    (function () {
+      var REF = '国';
+      var cv = document.createElement('canvas'); cv.width = 8; cv.height = 8;
+      var ctx = cv.getContext('2d');
+      function inkCenter(ch, font) {
+        ctx.font = font;
+        var m = ctx.measureText(ch);
+        var l = m.actualBoundingBoxLeft || 0, r = m.actualBoundingBoxRight || 0;
+        var a = m.actualBoundingBoxAscent || 0, d = m.actualBoundingBoxDescent || 0;
+        if (!l && !r && !a && !d) return null;
+        return { x: (r - l) / 2, y: (d - a) / 2 };
+      }
+      function apply() {
+        var els = document.querySelectorAll('.gaozhi-char--center');
+        for (var i = 0; i < els.length; i++) {
+          var el = els[i];
+          var cs = getComputedStyle(el);
+          var font = parseFloat(cs.fontSize) + 'px ' + cs.fontFamily;
+          var t = inkCenter(el.textContent || '', font);
+          var r = inkCenter(REF, font);
+          if (!t || !r) continue;
+          el.style.transform = 'translate(' + (r.x - t.x).toFixed(2) + 'px,' + (r.y - t.y).toFixed(2) + 'px)';
+        }
+      }
+      function boot() { apply(); document.fonts && document.fonts.ready.then(apply); }
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
+    })();
+  </script>
 </body>
 </html>`;
 }

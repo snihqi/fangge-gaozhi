@@ -430,6 +430,8 @@ body {
 /* フローティング直接入力・IME変換レイヤー */
 .gaozhi-ime-input {
   position: fixed;
+  /* 只用来接键盘：挡住鼠标会让「鼠标停在当前格上时无法滚动」 */
+  pointer-events: none;
   width: var(--gaozhi-cell-size);
   height: var(--gaozhi-cell-size);
   opacity: 0;
@@ -600,4 +602,63 @@ body {
 
 .gaozhi-viewport::-webkit-scrollbar-corner {
   background: transparent;
+}
+
+/* ── 查找 / 替换 ── */
+.gaozhi-find-bar {
+  position: fixed;
+  top: 12px;
+  right: 20px;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--gaozhi-toolbar-bg);
+  border: 1px solid var(--gaozhi-toolbar-border);
+  border-radius: var(--gaozhi-border-radius-md);
+  box-shadow: 0 8px 24px #0003;
+  font-family: var(--gaozhi-ui-font-family);
+  font-size: var(--gaozhi-toolbar-font-size);
+}
+.gaozhi-find-bar[hidden] { display: none; }
+.gaozhi-find-row { display: flex; align-items: center; gap: 6px; }
+.gaozhi-find-input {
+  flex: 1 1 auto;
+  min-width: 140px;
+  padding: 3px 8px;
+  font: inherit;
+  color: var(--gaozhi-text-main);
+  background: var(--gaozhi-paper-bg);
+  border: 1px solid var(--gaozhi-toolbar-border);
+  border-radius: var(--gaozhi-border-radius-sm);
+}
+.gaozhi-find-counter {
+  min-width: 48px;
+  text-align: center;
+  color: var(--gaozhi-text-sub, #888);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.gaozhi-find-bar button {
+  padding: 2px 8px;
+  font: inherit;
+  cursor: pointer;
+  color: var(--gaozhi-text-main);
+  background: transparent;
+  border: 1px solid var(--gaozhi-toolbar-border);
+  border-radius: var(--gaozhi-border-radius-sm);
+}
+.gaozhi-find-bar button:hover { background: var(--gaozhi-toolbar-hover, #00000010); }
+
+.gaozhi-cell.is-found { background: #ffd54f99; }
+.gaozhi-cell.is-found-current { background: #ff9800cc; outline: 2px solid #ff6f00; }
+
+/* 柱里的页码（此前只有类名、没有样式，靠继承摆位） */
+.gaozhi-page-num {
+  font-size: 11px;
+  line-height: 1;
+  letter-spacing: 0.04em;
+  color: var(--gaozhi-text-sub, #888);
+  font-variant-numeric: tabular-nums;
 }

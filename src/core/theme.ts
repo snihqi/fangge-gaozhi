@@ -237,8 +237,8 @@ export const GRID_COLOR_NAMES: Record<GridColorTheme, string> = {
 
 export const TYPOGRAPHY_TOKENS: TypographyTokens = {
   // 正文：优先使用扩展内置的霞鹜文楷等宽 GB（@font-face 注入），未命中时回退本机同款字体与中文楷体・宋体
-  fontFamily:
-    '"Gaozhi Body", "Gaozhi WenKai Mono", "LXGW WenKai Mono GB", "霞鹜文楷等宽 GB", "Kaiti SC", "STKaiti", "Songti SC", "Noto Serif CJK SC", "SimSun", serif',
+  // 与正文字体栈共用一份定义，避免两处各写一套以后逐渐走样
+  fontFamily: BODY_FONT_STACKS.wenkai,
   uiFontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", sans-serif',
   cellFontSize: '18px',
   toolbarFontSize: '12px',
@@ -368,6 +368,7 @@ export type WebviewToHostMessage =
       format: 'html' | 'combined';
     }
   | { type: 'CURSOR_CHANGED'; offset: number }
+  | { type: 'SELECTION_STATS'; chars: number | null }
   | { type: 'NOTIFY'; message: string }
   | { type: 'TOGGLE_QUOTES' }
   | { type: 'TOGGLE_BLANK_LINES' }

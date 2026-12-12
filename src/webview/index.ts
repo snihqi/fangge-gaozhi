@@ -3,6 +3,7 @@
  */
 
 import {
+  clickOffsetForCell,
   compareGridCoords,
   getSelectAllCoords,
   getSelectedRangeInfo,
@@ -22,6 +23,9 @@ import {
 import { GaozhiSheetRenderer } from './components/GaozhiPage';
 import { GridInputController } from './components/InputController';
 import { EditorToolbar } from './components/Toolbar';
+import { FindBar } from './components/FindBar';
+import { rangesOverlap, firstOverlappingIndex } from '../core/textRange';
+import { PageRect, pickViewAnchor, ViewAnchor } from '../core/viewAnchor';
 
 declare function acquireVsCodeApi(): {
   postMessage(msg: WebviewToHostMessage): void;
@@ -49,7 +53,14 @@ class GaozhiWebviewApp {
     ...(readInjectedConfig() ?? {}),
   });
   private layout: DocumentLayoutResult = layoutDocument('', 20, 20);
-  private layoutKey: string | undefined;
+  private findBar!: FindBar;
+  private findMatches: Array<{ start: number; end: number }> = [];
+  private findIndex = 0;
+  private lastSelectionChars: number | null = null;
+  private selectionStatsTimer: ReturnType<typeof setTimeout> | undefined;
+  private layoutText: string | undefined;
+  private layoutCharsPerLine = 0;
+  private layoutLinesPerPage = 0;
   /** zoom=0（适应窗口）时按视口算出的实际倍率 */
   private fitZoom = 1;
   private fitResizeObserver: ResizeObserver | undefined;
@@ -67,10 +78,19 @@ class GaozhiWebviewApp {
     this.applyThemeVariables();
 
     this.toolbar = new EditorToolbar(rootContainer, {
+      onRequestEditorFocus: () => {
+        // 工具栏操作后把焦点还给稿纸；查找条开着时不要抢它的焦点
+        if (this.findBar?.isVisible) {
+          return;
+        }
+        this.inputController.focusAtCell(this.sheetRenderer.getActiveCellElement());
+      },
       onConfigChange: (partial) => {
-        this.config = { ...this.config, ...partial };
-        this.applyThemeVariables();
-        this.refreshLayout(false);
+        // 换方向/字号/缩放都会改纸张尺寸，必须按内容锚定再重排（见 applyGeometryChange）
+        this.applyGeometryChange(() => {
+          this.config = { ...this.config, ...partial };
+          this.applyThemeVariables();
+        });
         this.vscode.postMessage({
           type: 'UPDATE_CONFIG',
           partialConfig: partial,
@@ -83,7 +103,7 @@ class GaozhiWebviewApp {
     });
 
     this.sheetRenderer = new GaozhiSheetRenderer(rootContainer, {
-      onCellClick: (coords, cell, line, _cellEl, shiftKey) => {
+      onCellClick: (coords, cell, line, _cellEl, shiftKey, after) => {
         if (shiftKey) {
           if (!this.selectionAnchorCoords) {
             this.selectionAnchorCoords = { ...this.cursorCoords };
@@ -92,12 +112,10 @@ class GaozhiWebviewApp {
           this.selectionAnchorCoords = { ...coords };
         }
         this.cursorCoords = coords;
-        this.cursorRawOffset = cell.token
-          ? cell.token.rawStart
-          : line.paragraphIndex === -1
-            ? this.text.length
-            : line.lineEndRawOffset;
-        this.refreshLayout(true);
+        this.cursorRawOffset = clickOffsetForCell(cell, line, after, this.text.length);
+        this.refreshCursorOnly();
+        // 用户明确点了格子：无条件把焦点交给稿纸（即使查找条正开着，点了纸面就是要开始写字）
+        this.inputController.focusAtCell(this.sheetRenderer.getActiveCellElement());
       },
       onCellDragSelect: (coords, cell, line) => {
         if (!this.selectionAnchorCoords) {
@@ -107,14 +125,15 @@ class GaozhiWebviewApp {
           return;
         }
         this.cursorCoords = coords;
-        this.cursorRawOffset = cell.token
-          ? cell.token.rawStart
-          : line.paragraphIndex === -1
-            ? this.text.length
-            : line.lineEndRawOffset;
-        this.refreshLayout(true);
+        // ドラッグ選択は「文字の前」で固定（選択範囲の起点なので前後半は見ない）
+        this.cursorRawOffset = clickOffsetForCell(cell, line, false, this.text.length);
+        this.refreshCursorOnly();
       },
     });
+    // 滚动/跳转时新建出来的页要重贴查找高亮（派生状态不在页面缓存里）
+    this.sheetRenderer.onPagesBuilt = () => {
+      if (this.findMatches.length > 0) this.highlightMatches();
+    };
 
     // 窗口尺寸变化时，若处于「适应窗口」模式则重新计算倍率
     this.fitResizeObserver = new ResizeObserver(() => {
@@ -152,17 +171,71 @@ class GaozhiWebviewApp {
         }
         this.cursorCoords = newCoords;
         this.cursorRawOffset = gridCoordsToRawOffset(this.layout, newCoords);
-        this.refreshLayout(true);
+        this.refreshCursorOnly();
       },
       onSelectAll: () => this.selectAllCells(),
     });
 
-    this.sheetRenderer.getViewportElement().addEventListener('scroll', () => {
-      const activeCell = this.sheetRenderer.getActiveCellElement();
-      if (activeCell) {
+    this.findBar = new FindBar(rootContainer, {
+      onQuery: (query) => this.runFind(query),
+      onNext: () => this.moveFind(1),
+      onPrev: () => this.moveFind(-1),
+      onReplace: (replacement) => this.replaceCurrent(replacement),
+      onReplaceAll: (replacement) => this.replaceAll(replacement),
+      onClose: () => {
+        this.clearFind();
+        // 焦点必须回到隐藏输入框：否则后续按键打不进字，方向键还会滚动整个页面
+        const activeCell = this.sheetRenderer.getActiveCellElement();
         this.inputController.focusAtCell(activeCell);
+      },
+    });
+
+    window.addEventListener('keydown', (event) => {
+      // Esc 关查找条：原来这句写在「必须按着 Ctrl/Cmd」之后，焦点在稿纸上时单按 Esc 永远不生效。
+      // 输入法组字时的 Esc 是取消组字，不能顺带把查找条关掉。
+      if (event.key === 'Escape' && this.findBar.isVisible && !event.isComposing) {
+        event.preventDefault();
+        this.findBar.close();
+        return;
+      }
+      const mod = event.metaKey || event.ctrlKey;
+      if (!mod) {
+        return;
+      }
+      // Ctrl+Shift+F（VS Code 全局搜索）、AltGr 组合（Windows 上等于 Ctrl+Alt）不能被截走
+      if (event.shiftKey || event.altKey) {
+        return;
+      }
+      if (event.key.toLowerCase() === 'f') {
+        event.preventDefault();
+        this.findBar.open();
+      } else if (event.key.toLowerCase() === 'h') {
+        // Cmd+H 在 macOS 是隐藏窗口，这里只处理 Ctrl+H
+        if (!event.metaKey) {
+          event.preventDefault();
+          this.findBar.open();
+        }
       }
     });
+
+    // 滚动时 textarea 要跟着当前格走（输入法候选框定位用），按帧合并，别每个 scroll 事件都量一次布局
+    let scrollFocusScheduled = false;
+    this.sheetRenderer.getViewportElement().addEventListener(
+      'scroll',
+      () => {
+        if (scrollFocusScheduled) return;
+        scrollFocusScheduled = true;
+        requestAnimationFrame(() => {
+          scrollFocusScheduled = false;
+          const activeCell = this.sheetRenderer.getActiveCellElement();
+          if (activeCell) {
+            // 只定位不聚焦：滚动常常发生在查找条输入、阅读浏览时，抢焦点会让输入法直接上屏到稿纸
+            this.inputController.positionAtCell(activeCell);
+          }
+        });
+      },
+      { passive: true }
+    );
 
     window.addEventListener('message', (event: MessageEvent<HostToWebviewMessage>) => {
       this.handleHostMessage(event.data);
@@ -214,8 +287,51 @@ class GaozhiWebviewApp {
       return;
     }
     this.fitZoom = next;
-    this.applyThemeVariables();
+    // 缩放变了，纸张尺寸跟着变：同样按内容锚定，别让视图跳走
+    this.applyGeometryChange(() => this.applyThemeVariables());
+  }
+
+  /**
+   * 版式要变（换书写方向 / 换字号 / 缩放）时的统一入口。
+   *
+   * 只保住 scrollTop 的像素值是错的：竖排的纸是「宽 > 高」（每列还带 ruby 间距），
+   * 横排是「高 > 宽」，同一个 scrollTop 在两种方向下指向的是完全不同的内容，
+   * 所以换方向会"随机"跳到别的页。这里改成按内容锚定：
+   * 记下「视口上沿压着哪一页、压在这页的什么位置」，改完再把它放回原处。
+   */
+  private applyGeometryChange(mutate: () => void): void {
+    const anchor = this.captureViewAnchor();
+    mutate();
     this.refreshLayout(false);
+    if (anchor) this.restoreViewAnchor(anchor);
+  }
+
+  private captureViewAnchor(): ViewAnchor | null {
+    const viewport = this.sheetRenderer.getViewportElement();
+    const vp = viewport.getBoundingClientRect();
+    const pages: PageRect[] = this.sheetRenderer
+      .entries()
+      .sort((a, b) => a[0] - b[0])
+      .map(([pageIndex, entry]) => {
+        const r = entry.el.getBoundingClientRect();
+        return { pageIndex, left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+      });
+    return pickViewAnchor(pages, vp);
+  }
+
+  private restoreViewAnchor(anchor: ViewAnchor): void {
+    const viewport = this.sheetRenderer.getViewportElement();
+    // 锚点那一页可能因为换了方向而不在缓存里，先按需建出来
+    const el = this.sheetRenderer.ensurePageElement(anchor.pageIndex);
+    if (!el) return;
+    const vp = viewport.getBoundingClientRect();
+    const r = el.getBoundingClientRect();
+    if (!r.height || !r.width) return;
+    // 让这页的左上角回到「视口左上角减去同样的相对位置」
+    viewport.scrollTop += r.top - vp.top + anchor.fracY * r.height;
+    viewport.scrollLeft += r.left - vp.left + anchor.fracX * r.width;
+    // scroll 事件是异步的，这里同步补一次，避免第一帧看到空白页
+    this.sheetRenderer.syncVisiblePages();
   }
 
   private handleHostMessage(msg: HostToWebviewMessage): void {
@@ -235,6 +351,7 @@ class GaozhiWebviewApp {
         this.refreshLayout(true, true);
         this.computeFitZoom();
         this.sheetRenderer.getActiveCellElement()?.scrollIntoView({ block: 'center', inline: 'center' });
+        this.sheetRenderer.refreshInkAfterFonts();
         break;
       }
       case 'DOCUMENT_CHANGED': {
@@ -247,7 +364,8 @@ class GaozhiWebviewApp {
           this.version = msg.version;
           this.selectionAnchorCoords = null;
           this.cursorRawOffset = Math.min(this.cursorRawOffset, this.text.length);
-          this.refreshLayout(true, true);
+          // 整理/还原等外部改动：保住阅读位置，别把视图拽到光标页
+          this.refreshPreservingViewport(true);
         } else this.version = msg.version;
         break;
       }
@@ -259,8 +377,10 @@ class GaozhiWebviewApp {
           this.vscode.postMessage({ type: 'PRESERVE_CONFLICT', text: this.text });
           this.text = msg.text;
           this.version = msg.version;
+          // 全文被宿主换掉：和 DOCUMENT_CHANGED 一样要折叠选区（铁律 9），且不能抢查找条的焦点
+          this.selectionAnchorCoords = null;
           this.cursorRawOffset = Math.min(this.cursorRawOffset, this.text.length);
-          this.refreshLayout(true, true);
+          this.refreshLayout(!this.isFindBarFocused(), true);
           break;
         }
         this.version = msg.version;
@@ -268,21 +388,59 @@ class GaozhiWebviewApp {
         break;
       }
       case 'CONFIG_CHANGED': {
-        this.config = msg.config;
-        this.applyThemeVariables();
+        // 换书写方向时纸张长宽互换：按「视口左上角那一格」还原，而不是保住 scrollTop 像素值
+        this.applyGeometryChange(() => {
+          this.config = msg.config;
+          this.applyThemeVariables();
+        });
         this.toolbar.syncConfig(this.config);
-        this.refreshLayout(false);
         this.computeFitZoom();
+        // 焦点还给稿纸，但只定位不滚动（否则等价于"跳到光标页"）
+        if (!this.isFindBarFocused()) {
+          this.inputController.focusAtCell(this.sheetRenderer.getActiveCellElement());
+        }
         break;
       }
     }
   }
 
-  private applyLocalTextEdit(newText: string, newCursorOffset: number): void {
+  /** 焦点是否在查找条内（此时任何"自动聚焦稿纸"都必须让路） */
+  private isFindBarFocused(): boolean {
+    const active = document.activeElement;
+    if (!active || !this.findBar?.isVisible) {
+      return false;
+    }
+    return Boolean(active.closest('.gaozhi-find-bar'));
+  }
+
+  private applyLocalTextEdit(
+    newText: string,
+    newCursorOffset: number,
+    focusInput: boolean = true
+  ): void {
     this.text = newText;
     this.cursorRawOffset = newCursorOffset;
-    this.refreshLayout(true, true);
+    // 程序化改字（替换、整理等）必须折叠选区：否则锚点还停在点击处，
+    // 光标每次跳到下一处匹配，就会画出一段"跟着走"的选区虚线框
+    this.selectionAnchorCoords = null;
+    this.refreshLayout(focusInput, true);
     if (this.pendingEdit === null) this.sendPendingEdit();
+  }
+
+  /**
+   * 重绘但保住当前阅读位置。
+   * 外部改字（整理：引号/段间空行/首行缩进、备份还原等）会让全文重排，
+   * 如果顺手把光标所在页滚进视野，正在别处阅读的人就会被拽走。
+   */
+  private refreshPreservingViewport(recomputeCoordsFromOffset: boolean): void {
+    const scroller = this.sheetRenderer.getViewportElement();
+    const keepTop = scroller.scrollTop;
+    const keepLeft = scroller.scrollLeft;
+    this.refreshLayout(false, recomputeCoordsFromOffset);
+    scroller.scrollTop = keepTop;
+    scroller.scrollLeft = keepLeft;
+    // 只把隐形输入框贴到当前格，不改焦点、不滚动
+    this.inputController.positionAtCell(this.sheetRenderer.getActiveCellElement());
   }
 
   private sendPendingEdit(): void {
@@ -290,11 +448,49 @@ class GaozhiWebviewApp {
     this.vscode.postMessage({ type: 'EDIT_TEXT', text: this.text, version: this.version });
   }
 
+  /** 光标出了视口就滚回来，并把 textarea 对到当前格、保证它拿着焦点 */
+  private revealCursorAndFocus(): void {
+    if (this.isFindBarFocused()) {
+      // 用户在查找条里操作时，光标移动不代表要回去打字
+      return;
+    }
+    const activeCell = this.sheetRenderer.getActiveCellElement();
+    if (activeCell) {
+      const rect = activeCell.getBoundingClientRect();
+      const vp = this.sheetRenderer.getViewportElement().getBoundingClientRect();
+      const offscreen =
+        rect.top < vp.top || rect.bottom > vp.bottom || rect.left < vp.left || rect.right > vp.right;
+      if (offscreen) {
+        activeCell.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    }
+    this.inputController.focusAtCell(activeCell, { onlyIfNeeded: true });
+  }
+
+  /**
+   * 只有光标/选区变了（文字、布局都没变）：不必走 render()。
+   * 点击、拖选、方向键、全选都走这里——原来点击/拖选每挪一格都完整跑一遍 render
+   * （给每个可见页重算内容指纹），查找条打开时还会把整篇重新搜索并滚动到匹配处，
+   * 导致点一下格子视图就被拽走。
+   */
+  private refreshCursorOnly(): void {
+    this.sheetRenderer.updateCursor(this.cursorCoords, this.selectionAnchorCoords);
+    this.reportSelectionStats();
+    this.scheduleCursorReport();
+    this.revealCursorAndFocus();
+  }
+
   private refreshLayout(focusInput: boolean, recomputeCoordsFromOffset: boolean = false): void {
-    const key = `${this.config.charsPerLine}:${this.config.linesPerPage}:${this.text}`;
-    if (key !== this.layoutKey) {
+    // 文字与版式分开比：原来每次拼 `${cpl}:${lpp}:${text}` 都要复制一份整篇文本
+    if (
+      this.text !== this.layoutText ||
+      this.config.charsPerLine !== this.layoutCharsPerLine ||
+      this.config.linesPerPage !== this.layoutLinesPerPage
+    ) {
       this.layout = layoutDocument(this.text, this.config.charsPerLine, this.config.linesPerPage);
-      this.layoutKey = key;
+      this.layoutText = this.text;
+      this.layoutCharsPerLine = this.config.charsPerLine;
+      this.layoutLinesPerPage = this.config.linesPerPage;
     }
     if (recomputeCoordsFromOffset) {
       this.cursorCoords = rawOffsetToGridCoords(this.layout, this.cursorRawOffset);
@@ -307,16 +503,166 @@ class GaozhiWebviewApp {
       this.selectionAnchorCoords,
       this.fileName
     );
+    // 未重建的页面不会带最新光标/选区，这里统一再刷一遍（只改类，不动 DOM）
+    this.sheetRenderer.updateCursor(this.cursorCoords, this.selectionAnchorCoords);
+    this.reportSelectionStats();
+    // 重绘会重建页面 DOM：查找高亮要重贴；文字变了匹配数也可能变，计数一并刷新。
+    // 注意不能只在「原本有命中」时才重算——把最后一个匹配删掉后也该显示「无结果」。
+    // scroll=false：这是重绘，不是用户在翻查找结果，不能把视图从光标处拽走。
+    if (this.findBar?.isVisible && this.findBar.queryText) {
+      const status = this.runFind(this.findBar.queryText, true, false);
+      this.findBar.setStatus(status);
+    }
 
     this.scheduleCursorReport();
 
     if (focusInput) {
-      const activeCell = this.sheetRenderer.getActiveCellElement();
-      if (activeCell) {
-        activeCell.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-      }
-      this.inputController.focusAtCell(activeCell);
+      this.revealCursorAndFocus();
     }
+  }
+
+  /** 计算匹配并高亮；返回总数与当前位置（从 1 开始，便于界面显示） */
+  private runFind(
+    query: string,
+    keepIndex = false,
+    scroll = true
+  ): { total: number; current: number } {
+    const previousIndex = this.findIndex;
+    this.findMatches = [];
+    this.findIndex = 0;
+    if (!query) {
+      this.clearFindHighlight();
+      return { total: 0, current: 0 };
+    }
+    // toLowerCase 对个别字符（如 İ）会改变长度，偏移就和原文对不上了——长度变了就退回区分大小写
+    const lowerText = this.text.toLowerCase();
+    const lowerQuery = query.toLowerCase();
+    const haystack = lowerText.length === this.text.length ? lowerText : this.text;
+    const needle = lowerQuery.length === query.length ? lowerQuery : query;
+    let from = 0;
+    while (from <= haystack.length) {
+      const at = haystack.indexOf(needle, from);
+      if (at === -1) break;
+      this.findMatches.push({ start: at, end: at + needle.length });
+      from = at + Math.max(1, needle.length);
+    }
+    if (keepIndex && this.findMatches.length > 0) {
+      this.findIndex = Math.min(previousIndex, this.findMatches.length - 1);
+    }
+    this.highlightMatches();
+    if (scroll) this.scrollToMatch(this.findIndex);
+    return this.findStatus();
+  }
+
+  private findStatus(): { total: number; current: number } {
+    return {
+      total: this.findMatches.length,
+      current: this.findMatches.length ? this.findIndex + 1 : 0,
+    };
+  }
+
+  /**
+   * 查找条关闭后匹配会被清空，再次打开时查询框里还留着上次的词：
+   * 此时按 Enter/替换，应当先重新搜索，而不是报「无结果」。
+   */
+  private ensureFindMatches(): void {
+    if (this.findMatches.length === 0 && this.findBar.queryText) {
+      this.runFind(this.findBar.queryText);
+    }
+  }
+
+  private moveFind(delta: number): { total: number; current: number } {
+    this.ensureFindMatches();
+    if (this.findMatches.length === 0) {
+      return { total: 0, current: 0 };
+    }
+    this.findIndex = (this.findIndex + delta + this.findMatches.length) % this.findMatches.length;
+    this.highlightMatches();
+    this.scrollToMatch(this.findIndex);
+    return this.findStatus();
+  }
+
+  /**
+   * 把匹配区间映射成格子，加 is-found / is-found-current 类。
+   * 偏移取自「当前布局」而不是 DOM（缓存页内容没变时 DOM 里的偏移会过期）；
+   * 匹配按起点有序，二分查找——原来每处匹配调两次 rawOffsetToGridCoords（各扫一遍全文），
+   * 20 万字里搜「的」（约 2.5 万处）要卡十几秒，且打开查找条后每次按键、点击都会重来一遍。
+   */
+  private highlightMatches(): void {
+    this.clearFindHighlight();
+    const matches = this.findMatches;
+    if (matches.length === 0) return;
+    const current = matches[this.findIndex];
+
+    this.sheetRenderer.forEachRenderedCell((el, cell) => {
+      const token = cell.token;
+      if (!token) return;
+      // 悬挂标点与本格同居：本格的区间延伸到悬挂字符末尾，匹配到悬挂标点时本格也亮
+      const hang = cell.hangingTokens[cell.hangingTokens.length - 1];
+      const start = token.rawStart;
+      const end = hang ? hang.rawEnd : token.rawEnd;
+      if (firstOverlappingIndex(matches, start, end) === -1) return;
+      el.classList.add('is-found');
+      if (current && rangesOverlap(start, end, current.start, current.end)) {
+        el.classList.add('is-found-current');
+      }
+    });
+  }
+
+  private clearFindHighlight(): void {
+    for (const [, entry] of this.sheetRenderer.entries()) {
+      entry.el
+        .querySelectorAll<HTMLElement>('.gaozhi-cell.is-found, .gaozhi-cell.is-found-current')
+        .forEach((el) => el.classList.remove('is-found', 'is-found-current'));
+    }
+  }
+
+  private clearFind(): void {
+    this.findMatches = [];
+    this.findIndex = 0;
+    this.clearFindHighlight();
+  }
+
+  private scrollToMatch(index: number): void {
+    const match = this.findMatches[index];
+    if (!match) return;
+    const coords = rawOffsetToGridCoords(this.layout, match.start);
+    // 匹配所在页若已被回收（离视口远），ensureCellElement 会就地重建，否则「下一个」在长文里会没反应
+    const el = this.sheetRenderer.ensureCellElement(coords.globalLineIndex, coords.cellIndex);
+    el?.scrollIntoView({ block: 'center', inline: 'center' });
+  }
+
+  private replaceCurrent(replacement: string): { total: number; current: number } {
+    this.ensureFindMatches();
+    const match = this.findMatches[this.findIndex];
+    if (!match) {
+      return { total: 0, current: 0 };
+    }
+    const next = this.text.slice(0, match.start) + replacement + this.text.slice(match.end);
+    // focusInput=false：焦点必须留在查找条，否则连按 Enter 替换时，第二下回车会落进稿纸变成换行。
+    // 重绘时 refreshLayout 已按新文本重新搜索（保留序号，等于停在下一处），这里只需滚到那里。
+    this.applyLocalTextEdit(next, match.start + replacement.length, false);
+    this.scrollToMatch(this.findIndex);
+    return this.findStatus();
+  }
+
+  private replaceAll(replacement: string): { total: number; current: number } {
+    this.ensureFindMatches();
+    if (this.findMatches.length === 0) {
+      return { total: 0, current: 0 };
+    }
+    let result = '';
+    let cursor = 0;
+    for (const m of this.findMatches) {
+      result += this.text.slice(cursor, m.start) + replacement;
+      cursor = m.end;
+    }
+    result += this.text.slice(cursor);
+    const firstStart = this.findMatches[0].start;
+    // 同 replaceCurrent：不抢查找条焦点。重绘会按新文本重新搜索——
+    // 替换内容若仍含查询词，高亮与计数据实反映剩余命中，而不是清空匹配却留着高亮。
+    this.applyLocalTextEdit(result, firstStart, false);
+    return this.findStatus();
   }
 
   /** Cmd/Ctrl+A：选中整篇稿件的全部文字格 */
@@ -328,10 +674,43 @@ class GaozhiWebviewApp {
     this.selectionAnchorCoords = range.anchor;
     this.cursorCoords = range.focus;
     this.cursorRawOffset = this.text.length;
-    this.refreshLayout(true);
+    this.refreshCursorOnly();
   }
 
   /** カーソル位置を Host に知らせ、次回開いた時にその位置から表示できるようにする */
+  /** 上报选区字数：有选区时报「选中 N 字」，无选区时报 null（状态栏恢复全文统计） */
+  private reportSelectionStats(): void {
+    const anchor = this.selectionAnchorCoords;
+    const cursor = this.cursorCoords;
+    if (!anchor || (anchor.globalLineIndex === cursor.globalLineIndex && anchor.cellIndex === cursor.cellIndex)) {
+      this.postSelectionStats(null);
+      return;
+    }
+    // 用现成的选区范围函数：它按「整格」取区间（含最后一格），
+    // 之前自己用格子的起点算端点，会把选中的最后一个字漏掉（选4个字显示3）
+    const info = getSelectedRangeInfo(this.layout, this.text, anchor, cursor);
+    if (!info.hasMultiSelection || info.rawEnd <= info.rawStart) {
+      this.postSelectionStats(null);
+      return;
+    }
+    const picked = this.text.slice(info.rawStart, info.rawEnd).replace(/[\s　]/g, '');
+    this.postSelectionStats(picked.length ? Array.from(picked).length : null);
+  }
+
+  private postSelectionStats(chars: number | null): void {
+    if (chars === this.lastSelectionChars) {
+      return;
+    }
+    this.lastSelectionChars = chars;
+    if (this.selectionStatsTimer) {
+      clearTimeout(this.selectionStatsTimer);
+    }
+    this.selectionStatsTimer = setTimeout(() => {
+      this.selectionStatsTimer = undefined;
+      this.vscode.postMessage({ type: 'SELECTION_STATS', chars: this.lastSelectionChars });
+    }, 120);
+  }
+
   private scheduleCursorReport(): void {
     if (this.cursorRawOffset === this.reportedCursorOffset) return;
     if (this.cursorReportTimer) clearTimeout(this.cursorReportTimer);

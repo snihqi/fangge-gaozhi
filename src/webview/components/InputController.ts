@@ -44,11 +44,24 @@ export class GridInputController {
     this.bindEvents();
   }
 
-  public focusAtCell(cellElement: HTMLElement | null): void {
-    if (cellElement) {
-      const rect = cellElement.getBoundingClientRect();
-      this.textarea.style.left = `${Math.max(0, rect.left)}px`;
-      this.textarea.style.top = `${Math.max(0, rect.top)}px`;
+  /** 只把隐藏输入框对到格子上，不改焦点归属（滚动时用，绝不能抢查找条的焦点） */
+  public positionAtCell(cellElement: HTMLElement | null): void {
+    if (!cellElement) {
+      return;
+    }
+    const rect = cellElement.getBoundingClientRect();
+    this.textarea.style.left = `${Math.max(0, rect.left)}px`;
+    this.textarea.style.top = `${Math.max(0, rect.top)}px`;
+  }
+
+  public focusAtCell(
+    cellElement: HTMLElement | null,
+    options: { onlyIfNeeded?: boolean } = {}
+  ): void {
+    this.positionAtCell(cellElement);
+    // 已经聚焦时不要重复 focus()：会打断输入法组字，也让每次重绘都多一次聚焦开销
+    if (options.onlyIfNeeded && document.activeElement === this.textarea) {
+      return;
     }
     this.textarea.focus({ preventScroll: true });
   }
@@ -57,6 +70,14 @@ export class GridInputController {
     this.textarea.addEventListener('compositionstart', () => {
       this.isComposing = true;
       this.textarea.classList.add('is-composing');
+    });
+
+    // 组字中途失焦（点了工具栏/切走窗口）时，个别输入法不会补发 compositionend，
+    // isComposing 就会一直卡在 true，之后所有按键都被当成组字而忽略——稿纸「打不了字」。
+    // 失焦即视为组字结束；若 compositionend 随后补到，它自己的处理逻辑不依赖这个标志，不会重复提交。
+    this.textarea.addEventListener('blur', () => {
+      this.isComposing = false;
+      this.textarea.classList.remove('is-composing');
     });
 
     this.textarea.addEventListener('compositionend', (e: CompositionEvent) => {

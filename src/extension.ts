@@ -5,6 +5,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
+
+/** 构建时由 esbuild 注入（见 esbuild.js 的 define） */
+declare const __APP_VERSION__: string;
 import {
   buildWebviewHtml,
   GaozhiEditorProvider,
@@ -474,10 +477,41 @@ export function activate(context: vscode.ExtensionContext): void {
     return path.basename(destination.path);
   };
 
+  // 导出用的字体：跟随编辑器里选的正文（霞鹜 / 远星），读成 data URI 内嵌进 HTML，
+  // 读者机器没装字体也能正确显示
+  const EXPORT_FONTS: Record<string, { file: string; family: string }> = {
+    wenkai: { file: 'gaozhi-wenkai-mono-gb.woff2', family: 'Gaozhi WenKai Mono' },
+    lakeus: { file: 'lakeus-851.woff2', family: 'Gaozhi Lakeus 851' },
+  };
+  const fontCache = new Map<string, string | undefined>();
+
+  const exportFontOptions = (
+    cfg: ReturnType<typeof readGaozhiConfigFromVscode>
+  ): { fontDataUri?: string; fontFamily?: string } => {
+    if (!vscode.workspace.getConfiguration('gaozhi').get<boolean>('exportEmbedFont', true)) {
+      return {};
+    }
+    const key = cfg.bodyFont === 'lakeus' ? 'lakeus' : 'wenkai';
+    if (!fontCache.has(key)) {
+      try {
+        const spec = EXPORT_FONTS[key];
+        const fontPath = path.join(context.extensionUri.fsPath, 'assets', 'fonts', spec.file);
+        fontCache.set(key, `data:font/woff2;base64,${fs.readFileSync(fontPath).toString('base64')}`);
+      } catch {
+        fontCache.set(key, undefined); // 读不到就退回系统字体栈，不让导出失败
+      }
+    }
+    const fontDataUri = fontCache.get(key);
+    return fontDataUri ? { fontDataUri, fontFamily: EXPORT_FONTS[key].family } : {};
+  };
+
   const exportSingleDocument = async (doc: vscode.TextDocument) => {
     const cfg = readGaozhiConfigFromVscode();
     const title = path.basename(doc.fileName, path.extname(doc.fileName));
-    const html = generateManuscriptHtml(title, doc.getText(), cfg);
+    const html = generateManuscriptHtml(title, doc.getText(), cfg, {
+      ...exportFontOptions(cfg),
+      version: __APP_VERSION__,
+    });
     const name = await writeExport(`${doc.fileName}.gaozhi.html`, html);
     if (name) {
       void vscode.window.showInformationMessage(
@@ -512,7 +546,10 @@ export function activate(context: vscode.ExtensionContext): void {
       .join('\n\n');
 
     const cfg = readGaozhiConfigFromVscode();
-    const html = generateManuscriptHtml(manifest.title, combinedText, cfg);
+    const html = generateManuscriptHtml(manifest.title, combinedText, cfg, {
+      ...exportFontOptions(cfg),
+      version: __APP_VERSION__,
+    });
     const safeTitle = manifest.title.replace(/[\\/:*?\"<>|\x00-\x1f]/g, '_').replace(/^\.+$/, '_').trim() || 'manuscript';
     const name = await writeExport(path.join(root, `${safeTitle}.combined.gaozhi.html`), html);
     if (name) {
@@ -533,6 +570,8 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }
   );
+
+  editorProvider.onSelectionStats = (chars) => statusBar.setSelectionChars(chars);
 
   // ── 原稿ツリー（入力のたびではなく、保存・ファイル増減・設定変更時に更新） ──
   const manuscriptWatcher = vscode.workspace.createFileSystemWatcher('**/*.{txt,md}', false, true, false);

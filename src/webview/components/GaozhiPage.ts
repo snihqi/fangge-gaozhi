@@ -2,12 +2,13 @@
  * 方格稿纸 Page Renderer Component (原稿用紙ページ・グリッド描画コンポーネント)
  */
 
-import { compareGridCoords, isCellInSelection } from '../../core/cursorLogic';
-import { DocumentLayoutResult, GaozhiCell, GaozhiLine } from '../../core/layoutEngine';
+import { isCellInSelection } from '../../core/cursorLogic';
+import { DocumentLayoutResult, GaozhiCell, GaozhiLine, lineAt } from '../../core/layoutEngine';
 import { getDisplayChar } from '../../core/quoteMapping';
 import { GaozhiConfig } from '../../core/theme';
+import { pageContentKey } from '../../core/pageSignature';
 import { needsDashRotate, needsInkCenter } from '../../core/punctFallback';
-import { punctInkShift } from '../punctMetrics';
+import { punctInkShift, resetPunctInkCache } from '../punctMetrics';
 
 export interface CellCoordinates {
   globalLineIndex: number;
@@ -20,7 +21,9 @@ export interface SheetViewCallbacks {
     cell: GaozhiCell,
     line: GaozhiLine,
     cellElement: HTMLElement,
-    shiftKey: boolean
+    shiftKey: boolean,
+    /** 点击点是否落在格子的后半边（书写方向上的后一半） */
+    after: boolean
   ) => void;
   onCellDragSelect: (
     coords: CellCoordinates,
@@ -40,16 +43,25 @@ export interface SheetRenderOptions {
 export class GaozhiSheetRenderer {
   private readonly viewport: HTMLElement;
   private activeCellEl: HTMLElement | null = null;
+  private markedCells: HTMLElement[] = [];
   private isMouseSelecting: boolean = false;
   private shells: HTMLDivElement[] = [];
   private pageCache = new Map<number, { el: HTMLElement; sig: string }>();
   private scrollBound = false;
   private lastLayout: DocumentLayoutResult | undefined;
   private lastConfig: GaozhiConfig | undefined;
-  private lastCursor: CellCoordinates = { globalLineIndex: 0, cellIndex: 0 };
-  private lastAnchor: CellCoordinates | null = null;
   private lastFileName = '';
   private lastOptions: SheetRenderOptions = {};
+  /** 已做过标点墨迹校准的元素（字体/字号变了就整体作废重算） */
+  private inkDone = new WeakSet<HTMLElement>();
+  private inkKey = '';
+
+  /**
+   * 滚动/跳转导致新页面被建出来之后的回调。
+   * 查找高亮这类「派生状态」不在页面缓存里，需要在这里重贴（铁律 3）。
+   * 注意：render() 路径不触发它——render 的调用方自己会在渲染后重贴。
+   */
+  public onPagesBuilt?: () => void;
 
   constructor(
     container: HTMLElement,
@@ -62,14 +74,215 @@ export class GaozhiSheetRenderer {
     window.addEventListener('mouseup', () => {
       this.isMouseSelecting = false;
     });
+
+    // 鼠标事件委托在 viewport 上：每页 400 格原来各挂 2 个监听器（+800 个闭包），
+    // 每次重建一页都要白白创建/销毁它们；且闭包捕获的是建页时的 cell/line，
+    // 页面内容没变但文档前面被编辑后，偏移就是过期的（点击落点错位）。
+    // 现在点击时按 (行, 格) 到「当前布局」里取最新的 cell/line。
+    this.viewport.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || this.lastOptions.readOnly) return;
+      const hit = this.resolveCell(e.target);
+      if (!hit) return;
+      e.preventDefault();
+      this.isMouseSelecting = true;
+      this.callbacks.onCellClick(
+        hit.coords,
+        hit.cell,
+        hit.line,
+        hit.el,
+        e.shiftKey,
+        this.isAfterHalf(e, hit.el)
+      );
+    });
+    // mouseover 会冒泡（mouseenter 不会）；格内子元素之间移动时坐标不变，回调里已有同坐标去重
+    this.viewport.addEventListener('mouseover', (e) => {
+      if (!this.isMouseSelecting || (e.buttons & 1) === 0 || this.lastOptions.readOnly) return;
+      const hit = this.resolveCell(e.target);
+      if (!hit) return;
+      this.callbacks.onCellDragSelect(hit.coords, hit.cell, hit.line, hit.el);
+    });
+
+    // 字体真正下载完成后，之前按回退字形量出来的标点位移要重算
+    (document as Document & { fonts?: FontFaceSet }).fonts?.addEventListener?.('loadingdone', () =>
+      this.applyInkCentering(true)
+    );
+  }
+
+  /** 每页行数（取自布局本身，不受配置里未规整的值影响） */
+  private linesPerPageOfLayout(): number {
+    return this.lastLayout?.pages[0]?.lines.length ?? 0;
+  }
+
+  /** 按全局行号取「当前布局」里的行 */
+  private lookupLine(globalLineIndex: number): GaozhiLine | undefined {
+    if (!this.lastLayout) return undefined;
+    const line = lineAt(this.lastLayout, globalLineIndex);
+    return line && line.globalLineIndex === globalLineIndex ? line : undefined;
+  }
+
+  /** 事件目标 → 格子元素 + 当前布局里的 cell/line */
+  private resolveCell(
+    target: EventTarget | null
+  ): { el: HTMLElement; coords: CellCoordinates; cell: GaozhiCell; line: GaozhiLine } | null {
+    const el = (target as Element | null)?.closest?.<HTMLElement>('.gaozhi-cell') ?? null;
+    if (!el || !this.viewport.contains(el)) return null;
+    const line = this.lookupLine(Number(el.dataset.globalLine));
+    const cell = line?.cells[Number(el.dataset.cellIndex)];
+    if (!line || !cell) return null;
+    return { el, coords: { globalLineIndex: line.globalLineIndex, cellIndex: cell.cellIndex }, cell, line };
+  }
+
+  /**
+   * クリック点がマスの「後半分」か。
+   * 横書きは左右、縦書きは上下（書き進む向き）で判定する。
+   */
+  private isAfterHalf(e: MouseEvent, el: HTMLElement): boolean {
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || !rect.height) return false;
+    const vertical = (this.lastConfig?.writingMode ?? 'vertical-rl') === 'vertical-rl';
+    const ratio = vertical
+      ? (e.clientY - rect.top) / rect.height
+      : (e.clientX - rect.left) / rect.width;
+    return ratio > 0.5;
+  }
+
+  /** 按需建出第 index 页并返回它的元素（版式变化后还原滚动位置用） */
+  public ensurePageElement(pageIndex: number): HTMLElement | null {
+    if (this.ensurePageAt(pageIndex)) {
+      this.applyInkCentering();
+      this.onPagesBuilt?.();
+    }
+    return this.pageCache.get(pageIndex)?.el ?? null;
+  }
+
+  /** 外部改了滚动位置之后，立刻补齐该出现的页（否则要等 scroll 事件，会闪一帧空白） */
+  public syncVisiblePages(): void {
+    if (this.fillVisiblePages()) {
+      this.applyInkCentering();
+      this.onPagesBuilt?.();
+    }
   }
 
   public getViewportElement(): HTMLElement {
     return this.viewport;
   }
 
+  /** 字体真正加载完后重算一次标点墨迹（首帧可能量的是回退字形） */
+  public refreshInkAfterFonts(): void {
+    const fonts = (document as Document & { fonts?: FontFaceSet }).fonts;
+    void fonts?.ready.then(() => this.applyInkCentering(true));
+  }
+
   public getActiveCellElement(): HTMLElement | null {
     return this.activeCellEl;
+  }
+
+  /** 已渲染的页（查找高亮时遍历用） */
+  public entries(): Array<[number, { el: HTMLElement; sig: string }]> {
+    return [...this.pageCache.entries()];
+  }
+
+  /** 按「全局行 + 格号」找当前 DOM 里的格子（只查该行所在页，不再扫全部已渲染页） */
+  public findCellElement(globalLineIndex: number, cellIndex: number): HTMLElement | null {
+    const lpp = this.linesPerPageOfLayout();
+    if (!lpp) return null;
+    const entry = this.pageCache.get(Math.floor(globalLineIndex / lpp));
+    return (
+      entry?.el.querySelector<HTMLElement>(
+        `.gaozhi-cell[data-global-line="${globalLineIndex}"][data-cell-index="${cellIndex}"]`
+      ) ?? null
+    );
+  }
+
+  /**
+   * 同 findCellElement，但目标页已被回收（远离视口）时会就地重建该页。
+   * 之前跳到远处（Ctrl+End、全选、查找下一个）时目标页不在 DOM 里，
+   * 找不到格子就既不滚动、光标也看不见。
+   */
+  public ensureCellElement(globalLineIndex: number, cellIndex: number): HTMLElement | null {
+    const found = this.findCellElement(globalLineIndex, cellIndex);
+    if (found) return found;
+    const lpp = this.linesPerPageOfLayout();
+    if (!lpp) return null;
+    if (this.ensurePageAt(Math.floor(globalLineIndex / lpp))) {
+      this.applyInkCentering();
+      this.onPagesBuilt?.();
+    }
+    return this.findCellElement(globalLineIndex, cellIndex);
+  }
+
+  /** 遍历当前已渲染的格子，连同「当前布局」里对应的 cell/line（DOM 里不存偏移，避免缓存页过期） */
+  public forEachRenderedCell(
+    callback: (el: HTMLElement, cell: GaozhiCell, line: GaozhiLine) => void
+  ): void {
+    const layout = this.lastLayout;
+    if (!layout) return;
+    for (const [index, entry] of this.pageCache) {
+      const page = layout.pages[index];
+      if (!page) continue;
+      // 页内 .gaozhi-line 的 DOM 顺序 = page.lines 顺序（前半、版心、后半；版心里没有 .gaozhi-line）
+      entry.el.querySelectorAll<HTMLElement>('.gaozhi-line').forEach((lineEl, i) => {
+        const line = page.lines[i];
+        if (!line) return;
+        const cellEls = lineEl.children;
+        for (let c = 0; c < cellEls.length; c++) {
+          const cell = line.cells[c];
+          if (cell) callback(cellEls[c] as HTMLElement, cell, line);
+        }
+      });
+    }
+  }
+
+  /**
+   * 只更新光标与选区高亮，不重建任何 DOM。
+   * 之前光标位置参与页面缓存签名，点一下格子就要重建整页（400 格），既卡又会在点击途中换掉节点，
+   * 造成「点了没反应」。现在光标与内容渲染解耦。
+   */
+  public updateCursor(cursor: CellCoordinates, anchor: CellCoordinates | null): void {
+    // 只清上一次标记过的格子（原来是每次遍历所有已渲染格子的 dataset，动辄上千个）
+    for (const el of this.markedCells) {
+      el.classList.remove('is-cursor', 'is-selected');
+    }
+    this.markedCells = [];
+
+    const active = this.ensureCellElement(cursor.globalLineIndex, cursor.cellIndex);
+    this.activeCellEl = active;
+    if (active) {
+      active.classList.add('is-cursor');
+      this.markedCells.push(active);
+    }
+
+    const samePoint =
+      !anchor ||
+      (anchor.globalLineIndex === cursor.globalLineIndex && anchor.cellIndex === cursor.cellIndex);
+    if (samePoint) {
+      return;
+    }
+
+    // 选区只在涉及的行里找，并且每页只查落在该页范围内的行：
+    // 原来每页都把 [from,to] 全部行查一遍，全选 500 页的稿子要做上万次 querySelectorAll
+    const lpp = this.linesPerPageOfLayout();
+    if (!lpp) return;
+    const fromLine = Math.min(anchor!.globalLineIndex, cursor.globalLineIndex);
+    const toLine = Math.max(anchor!.globalLineIndex, cursor.globalLineIndex);
+    for (const [index, entry] of this.pageCache) {
+      const lo = Math.max(fromLine, index * lpp);
+      const hi = Math.min(toLine, index * lpp + lpp - 1);
+      for (let l = lo; l <= hi; l++) {
+        const cells = entry.el.querySelectorAll<HTMLElement>(
+          `[data-global-line="${l}"] .gaozhi-cell`
+        );
+        if (cells.length === 0) continue;
+        cells.forEach((el) => {
+          if (el === active) return;
+          const cellIndex = Number(el.dataset.cellIndex);
+          if (isCellInSelection({ globalLineIndex: l, cellIndex }, anchor, cursor)) {
+            el.classList.add('is-selected');
+            this.markedCells.push(el);
+          }
+        });
+      }
+    }
   }
 
   public render(
@@ -82,8 +295,6 @@ export class GaozhiSheetRenderer {
   ): void {
     this.lastLayout = layout;
     this.lastConfig = config;
-    this.lastCursor = cursorCoords;
-    this.lastAnchor = selectionAnchorCoords;
     this.lastFileName = fileName;
     this.lastOptions = options;
 
@@ -110,24 +321,8 @@ export class GaozhiSheetRenderer {
       }
     }
 
-    const ensurePage = (index: number): HTMLElement | null => {
-      const page = layout.pages[index];
-      const shell = this.shells[index];
-      if (!page || !shell) return null;
-      const sig = this.pageSignature(layout, page, index, config, cursorCoords, selectionAnchorCoords, fileName);
-      const cached = this.pageCache.get(index);
-      if (cached && cached.sig === sig) {
-        if (cached.el.parentElement !== shell) shell.replaceChildren(cached.el);
-        return cached.el;
-      }
-      const el = this.buildPageElement(page);
-      shell.replaceChildren(el);
-      this.pageCache.set(index, { el, sig });
-      return el;
-    };
-
     // 先同步画出当前页，用于测量纸张尺寸（缩放「适应窗口」依赖它）
-    ensurePage(activePage);
+    this.ensurePageAt(activePage);
     const activeEl = this.pageCache.get(activePage)?.el;
     if (activeEl) {
       const rect = activeEl.getBoundingClientRect();
@@ -138,6 +333,7 @@ export class GaozhiSheetRenderer {
     // 同步补齐视口附近几页，避免出现「先空白、下一帧才出现」的闪烁
     this.fillVisiblePages();
 
+    // 只在这里校准一次（fillVisiblePages 不再自己校准，原来每次渲染要整套跑两遍）
     this.applyInkCentering();
 
     if (!this.scrollBound) {
@@ -150,7 +346,11 @@ export class GaozhiSheetRenderer {
           scheduled = true;
           requestAnimationFrame(() => {
             scheduled = false;
-            this.fillVisiblePages();
+            // 只有真的建出新页才需要校准标点、重贴查找高亮；纯滚动不做任何多余工作
+            if (this.fillVisiblePages()) {
+              this.applyInkCentering();
+              this.onPagesBuilt?.();
+            }
           });
         },
         { passive: true }
@@ -159,16 +359,30 @@ export class GaozhiSheetRenderer {
   }
 
   /** 竖排标点：用 Canvas 实测墨迹，把标点对到参考汉字的中心 */
-  private applyInkCentering(): void {
+  private applyInkCentering(force = false): void {
     const els = this.viewport.querySelectorAll<HTMLElement>('.gaozhi-char--center');
     if (els.length === 0) return;
 
-    // 两趟：先集中读取（getComputedStyle 会触发样式计算），再统一写入 transform，
-    // 避免「读-写-读-写」交替造成布局抖动。
+    // 同一批标点共用同一套字体与字号：只读一次计算样式，避免每个元素都触发样式计算
+    const first = getComputedStyle(els[0]);
+    const fontFamily = first.fontFamily;
+    const fontSize = parseFloat(first.fontSize);
+
+    // 字体/字号（缩放）变了，之前量的位移全部作废；已量过的元素跳过，
+    // 原来每次渲染、每个滚动帧都把视口里所有标点重算并比对一遍
+    const key = `${fontSize}|${fontFamily}`;
+    if (force || key !== this.inkKey) {
+      this.inkKey = key;
+      this.inkDone = new WeakSet();
+      // force = 字体刚加载完：之前可能是用回退字形量的，缓存里的数值也要作废
+      if (force) resetPunctInkCache();
+    }
+
+    // 两趟：先集中读取，再统一写入 transform，避免「读-写-读-写」交替造成布局抖动
     const pending: Array<{ el: HTMLElement; css: string }> = [];
     els.forEach((el) => {
-      const cs = getComputedStyle(el);
-      const shift = punctInkShift(el.textContent ?? '', cs.fontFamily, parseFloat(cs.fontSize));
+      if (this.inkDone.has(el)) return;
+      const shift = punctInkShift(el.textContent ?? '', fontFamily, fontSize);
       const css =
         shift && (Math.abs(shift.dx) > 0.05 || Math.abs(shift.dy) > 0.05)
           ? `translate(${shift.dx.toFixed(2)}px, ${shift.dy.toFixed(2)}px)`
@@ -179,14 +393,15 @@ export class GaozhiSheetRenderer {
       if (el.style.transform !== css) {
         el.style.transform = css;
       }
+      this.inkDone.add(el);
     }
   }
 
-  /** 视口（含上下预取一屏）内需要真实渲染的页 */
-  private fillVisiblePages(): void {
+  /** 视口（含上下预取一屏）内需要真实渲染的页；返回这次是否新建了页面 */
+  private fillVisiblePages(): boolean {
     const layout = this.lastLayout;
     const config = this.lastConfig;
-    if (!layout || !config) return;
+    if (!layout || !config) return false;
 
     const measured = parseFloat(
       this.viewport.style.getPropertyValue('--gaozhi-measured-page-height')
@@ -198,52 +413,52 @@ export class GaozhiSheetRenderer {
       Math.ceil((this.viewport.scrollTop + this.viewport.clientHeight) / pageStride) + 1
     );
 
+    let built = false;
     for (let i = startIndex; i <= endIndex; i++) {
-      this.ensurePageAt(i);
+      if (this.ensurePageAt(i)) built = true;
     }
     // 远离视口的页释放 DOM，保持长文滚动流畅
     for (const [index, entry] of this.pageCache) {
       if (index < startIndex - 1 || index > endIndex + 1) {
         entry.el.remove();
         this.pageCache.delete(index);
+      } else if (index < startIndex || index > endIndex) {
+        // 边缘缓冲页本轮没有重新校验：内容已过期的直接丢掉（滚到时会按新内容重建），
+        // 免得陈旧 DOM 被光标定位/查找当成真实页
+        const page = layout.pages[index];
+        if (!page || entry.sig !== this.pageSignature(layout, page, index, config, this.lastFileName)) {
+          entry.el.remove();
+          this.pageCache.delete(index);
+        }
       }
     }
-
-    // 新加载的页也要做标点校准（否则滚动出来的页标点不居中）
-    this.applyInkCentering();
+    return built;
   }
 
   private pageGapPx(): number {
-    const value = getComputedStyle(this.viewport).rowGap || getComputedStyle(this.viewport).gap;
-    const parsed = parseFloat(value);
+    const styles = getComputedStyle(this.viewport);
+    const parsed = parseFloat(styles.rowGap || styles.gap);
     return Number.isFinite(parsed) ? parsed : 0;
   }
 
-  private ensurePageAt(index: number): void {
+  /** 保证第 index 页的 DOM 与当前布局一致；返回是否新建了 DOM */
+  private ensurePageAt(index: number): boolean {
     const layout = this.lastLayout;
     const config = this.lastConfig;
     const shell = this.shells[index];
     const page = layout?.pages[index];
-    if (!layout || !config || !shell || !page) return;
+    if (!layout || !config || !shell || !page) return false;
 
-    const sig = this.pageSignature(
-      layout,
-      page,
-      index,
-      config,
-      this.lastCursor,
-      this.lastAnchor,
-      this.lastFileName
-    );
+    const sig = this.pageSignature(layout, page, index, config, this.lastFileName);
     const cached = this.pageCache.get(index);
     if (cached && cached.sig === sig) {
       if (cached.el.parentElement !== shell) shell.replaceChildren(cached.el);
-      return;
+      return false;
     }
-    this.shells[index].replaceChildren();
     const el = this.buildPageElement(page);
-    shell.appendChild(el);
+    shell.replaceChildren(el);
     this.pageCache.set(index, { el, sig });
+    return true;
   }
 
   /** 构造一页稿纸 DOM（内容与当前光标/选区状态一致） */
@@ -259,13 +474,7 @@ export class GaozhiSheetRenderer {
     frameEl.className = 'gaozhi-sheet-frame';
 
     frameEl.appendChild(
-      this.renderHalfBlock(
-        page.lines.slice(0, halfLines),
-        config,
-        this.lastCursor,
-        this.lastAnchor,
-        this.lastOptions
-      )
+      this.renderHalfBlock(page.lines.slice(0, halfLines), config, this.lastOptions)
     );
 
     const hashiraEl = document.createElement('div');
@@ -291,51 +500,24 @@ export class GaozhiSheetRenderer {
     frameEl.appendChild(hashiraEl);
 
     frameEl.appendChild(
-      this.renderHalfBlock(
-        page.lines.slice(halfLines),
-        config,
-        this.lastCursor,
-        this.lastAnchor,
-        this.lastOptions
-      )
+      this.renderHalfBlock(page.lines.slice(halfLines), config, this.lastOptions)
     );
 
     pageEl.appendChild(frameEl);
     return pageEl;
   }
 
-  /** 页面内容指纹：内容/光标/选区没变就不重建 DOM */
+  /** 页面内容指纹：只含内容与配置；光标/选区/文字偏移都不在内（铁律 2） */
   private pageSignature(
     layout: DocumentLayoutResult,
     page: DocumentLayoutResult['pages'][number],
     index: number,
     config: GaozhiConfig,
-    cursor: CellCoordinates,
-    anchor: CellCoordinates | null,
     fileName: string
   ): string {
-    let content = '';
-    for (const line of page.lines) {
-      for (const cell of line.cells) {
-        content += cell.token ? cell.token.char : '\u0000';
-        for (const h of cell.hangingTokens) content += h.char;
-        content += ',';
-      }
-      content += ';';
-    }
+    const content = pageContentKey(page, config.highlightDialogue);
 
     const linesPerPage = Math.max(1, config.linesPerPage);
-    const cursorPage = Math.floor(cursor.globalLineIndex / linesPerPage);
-    const cursorMark = cursorPage === index ? `C${cursor.cellIndex}` : '';
-
-    let selectionMark = '';
-    if (anchor) {
-      const aPage = Math.floor(anchor.globalLineIndex / linesPerPage);
-      if (index >= Math.min(aPage, cursorPage) && index <= Math.max(aPage, cursorPage)) {
-        selectionMark = `S${aPage === index ? anchor.cellIndex : 'x'}`;
-      }
-    }
-
     return [
       config.writingMode,
       // 字体影响标点是否借霞鹜字形（gaozhi-char--wk 类），必须参与缓存指纹，
@@ -347,8 +529,6 @@ export class GaozhiSheetRenderer {
       fileName,
       index,
       layout.totalPages,
-      cursorMark,
-      selectionMark,
       content,
     ].join('|');
   }
@@ -356,16 +536,10 @@ export class GaozhiSheetRenderer {
   private renderHalfBlock(
     lines: GaozhiLine[],
     config: GaozhiConfig,
-    cursorCoords: CellCoordinates,
-    selectionAnchorCoords: CellCoordinates | null,
     options: SheetRenderOptions
   ): HTMLElement {
     const halfEl = document.createElement('div');
     halfEl.className = 'gaozhi-half';
-
-    const hasMultiSelection =
-      selectionAnchorCoords !== null &&
-      compareGridCoords(selectionAnchorCoords, cursorCoords) !== 0;
 
     for (const line of lines) {
       const lineEl = document.createElement('div');
@@ -378,31 +552,15 @@ export class GaozhiSheetRenderer {
         cellEl.className = 'gaozhi-cell';
         cellEl.dataset.globalLine = String(line.globalLineIndex);
         cellEl.dataset.cellIndex = String(cell.cellIndex);
-
-        const coords: CellCoordinates = {
-          globalLineIndex: line.globalLineIndex,
-          cellIndex: cell.cellIndex,
-        };
-
-        const isCursor =
-          line.globalLineIndex === cursorCoords.globalLineIndex &&
-          cell.cellIndex === cursorCoords.cellIndex;
+        // 注意：这里不再往 DOM 里存 rawStart/rawEnd。缓存页在文档前部被编辑后内容没变、
+        // 偏移却整体平移，存在 DOM 里的偏移会过期；需要偏移的地方一律按 (行,格) 查当前布局。
 
         if (isChangedLine) {
           cellEl.classList.add('is-diff-changed');
         }
-
-        if (isCursor && !options.readOnly) {
-          cellEl.classList.add('is-cursor');
-          this.activeCellEl = cellEl;
-        }
-
-        if (
-          hasMultiSelection &&
-          isCellInSelection(coords, selectionAnchorCoords, cursorCoords)
-        ) {
-          cellEl.classList.add('is-selected');
-        }
+        // 注意：光标与选区**不在这里标记**。建页时标记的话，页面重建后这些类不在
+        // `markedCells` 里，下一次 updateCursor 清不掉，会越积越多（连续替换时满屏虚线框）。
+        // 唯一来源是 updateCursor()。
 
         if (config.highlightDialogue && cell.token?.isDialogue) {
           cellEl.classList.add('is-dialogue');
@@ -444,27 +602,6 @@ export class GaozhiSheetRenderer {
           }
           cellEl.appendChild(hangSpan);
         }
-
-        if (options.readOnly) {
-          lineEl.appendChild(cellEl);
-          continue;
-        }
-
-        cellEl.addEventListener('mousedown', (e) => {
-          if (e.button !== 0) {
-            return;
-          }
-          e.preventDefault();
-          this.isMouseSelecting = true;
-          this.callbacks.onCellClick(coords, cell, line, cellEl, e.shiftKey);
-        });
-
-        cellEl.addEventListener('mouseenter', (e) => {
-          if (!this.isMouseSelecting || (e.buttons & 1) === 0) {
-            return;
-          }
-          this.callbacks.onCellDragSelect(coords, cell, line, cellEl);
-        });
 
         lineEl.appendChild(cellEl);
       }

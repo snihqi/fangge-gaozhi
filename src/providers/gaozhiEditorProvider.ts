@@ -85,6 +85,9 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
   private activeDocument: vscode.TextDocument | undefined;
   private readonly openDocuments = new Map<string, number>();
 
+  /** 选区字数变化时通知外部（用于状态栏显示「选中 N 字」） */
+  public onSelectionStats?: (chars: number | null) => void;
+
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly onDocumentUpdated: (doc: vscode.TextDocument) => void,
@@ -207,6 +210,10 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
           }
           case 'CURSOR_CHANGED': {
             this.saveCursorOffset(document, msg.offset);
+            break;
+          }
+          case 'SELECTION_STATS': {
+            this.onSelectionStats?.(msg.chars);
             break;
           }
           case 'REQUEST_EXPORT': {
@@ -341,10 +348,12 @@ export function buildWebviewHtml(
   const lakeusFontUri = webview.asWebviewUri(
     vscode.Uri.joinPath(extensionUri, 'assets', 'fonts', 'lakeus-851.woff2')
   );
-  const bodyFontUri = webview.asWebviewUri(
-    vscode.Uri.joinPath(extensionUri, 'assets', 'fonts', 'gaozhi-body-fz-wods.woff2')
-  );
   const nonce = crypto.randomBytes(16).toString('base64');
+  // 当前正文字体：湖星/霞鹜。只给它 preload + font-display:block，
+  // 避免「先用回退字形画出来，再换成目标字体」的闪烁；其余字体保持 swap 不阻塞。
+  const activeBodyFont =
+    (initialConfig as { bodyFont?: string } | undefined)?.bodyFont === 'lakeus' ? 'lakeus' : 'wenkai';
+  const activeFontUri = activeBodyFont === 'lakeus' ? lakeusFontUri : fontUri;
   // 注入首帧配置：转义 < 防止提前闭合 script 标签
   const initialConfigJson = JSON.stringify(initialConfig ?? null).replace(/</g, '\\u003c');
   const safeTitle = title.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -355,27 +364,21 @@ export function buildWebviewHtml(
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; font-src ${webview.cspSource};" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="preload" as="font" type="font/woff2" href="${activeFontUri}" crossorigin />
   <style nonce="${nonce}">
-    @font-face {
-      font-family: 'Gaozhi Body';
-      src: url('${bodyFontUri}') format('woff2');
-      font-weight: 400;
-      font-style: normal;
-      font-display: block;
-    }
     @font-face {
       font-family: 'Gaozhi Lakeus 851';
       src: url('${lakeusFontUri}') format('woff2');
       font-weight: 400;
       font-style: normal;
-      font-display: block;
+      font-display: ${activeBodyFont === 'lakeus' ? 'block' : 'swap'};
     }
     @font-face {
       font-family: 'Gaozhi WenKai Mono';
       src: url('${fontUri}') format('woff2');
       font-weight: 400;
       font-style: normal;
-      font-display: block;
+      font-display: ${activeBodyFont === 'wenkai' ? 'block' : 'swap'};
     }
   </style>
   <link rel="stylesheet" href="${styleUri}" />

@@ -30,8 +30,8 @@
 7. **长文导航**
    滚动条常显；`PageUp`/`PageDown` 整页翻，`Cmd+Home`/`Cmd+End` 跳首尾。
 
-8. **排版输出与自动备份**
-   单篇或合并全书导出排版 HTML，可直接打印或存为 PDF。输入后约 1.5 秒自动备份，每 5 分钟一个版本，单文件保留 50 个。
+8. **排版输出（内嵌字体）**
+   单篇或合并全书导出排版 HTML，可直接打印或存为 PDF。HTML 里**内嵌霞鹜文楷**，读者机器没装该字体也不会退回宋体（文件因此约 10MB，可用 `gaozhi.exportEmbedFont` 关闭）。
 
 ## 快速开始
 
@@ -50,6 +50,7 @@
 | `gaozhi.charsPerLine` | 每行的格数（字数） | `20` |
 | `gaozhi.linesPerPage` | 每页的行数 | `20` |
 | `gaozhi.autoIndent` | 段落换行（Enter）时是否自动在行首插入两个全角空格（首行缩进两格） | `true` |
+| `gaozhi.exportEmbedFont` | 导出 HTML 时内嵌霞鹜文楷（+约 10MB） | `true` |
 | `gaozhi.includeMarkdown` | Markdown（.md）是否也用稿纸打开。默认开启；关闭后只有 .txt 由稿纸接管，.md 用普通编辑器。 | `true` |
 | `gaozhi.zoom` | 稿纸页面缩放倍率（只放大显示，不影响导出与字数统计） | `1` |
 | `gaozhi.bodyFont` | 正文字体：霞鹜文楷（默认）/ 远星夜行（缺字自动回落到霞鹜） | `wenkai` |

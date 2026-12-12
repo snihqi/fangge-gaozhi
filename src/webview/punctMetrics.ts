@@ -44,6 +44,11 @@ function inkCenter(ch: string, font: string): { x: number; y: number } | null {
   return { x: (right - left) / 2, y: (desc - asc) / 2 };
 }
 
+/** 字体加载完成后调用：缓存里的位移可能是按回退字形量的，需要重新测 */
+export function resetPunctInkCache(): void {
+  cache.clear();
+}
+
 /** 该字符相对参考汉字需要的位移（px）；不需要则返回 null */
 export function punctInkShift(ch: string, fontFamily: string, fontSizePx: number): InkShift | null {
   if (!ch || !Number.isFinite(fontSizePx) || fontSizePx <= 0) return null;

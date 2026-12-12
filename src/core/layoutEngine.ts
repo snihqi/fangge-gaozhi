@@ -204,6 +204,27 @@ export function layoutParagraph(
 }
 
 /**
+ * 按全局行号 O(1) 取行（页内行数固定，页号 = 行号 ÷ 每页行数）。
+ * 取代 `pages.flatMap(p => p.lines)[i]`——后者每次都要把全部行拷成新数组，
+ * 而光标/选区换算在每次按键、每次方向键都会调用。越界返回 undefined。
+ */
+export function lineAt(layout: DocumentLayoutResult, globalLineIndex: number): GaozhiLine | undefined {
+  const perPage = layout.pages[0]?.lines.length ?? 0;
+  if (!perPage || !Number.isInteger(globalLineIndex) || globalLineIndex < 0) return undefined;
+  return layout.pages[Math.floor(globalLineIndex / perPage)]?.lines[globalLineIndex % perPage];
+}
+
+/** 布局里的总行数（含末页补齐的空白行） */
+export function lineSlotCount(layout: DocumentLayoutResult): number {
+  return (layout.pages[0]?.lines.length ?? 0) * layout.pages.length;
+}
+
+/** 按全局行号顺序遍历所有行（不分配新数组） */
+export function* iterLines(layout: DocumentLayoutResult): Generator<GaozhiLine> {
+  for (const page of layout.pages) yield* page.lines;
+}
+
+/**
  * ドキュメント全体を原稿用紙のページ（charsPerLine × linesPerPage）に割り付ける
  */
 export function layoutDocument(

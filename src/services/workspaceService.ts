@@ -232,7 +232,6 @@ export function enableGaozhiInFolder(
   const vscodeDir = path.join(workspaceRoot, '.vscode');
   const settingsPath = path.join(vscodeDir, 'settings.json');
   const { text, settings } = readSettings(settingsPath);
-  const manifestPath = path.join(workspaceRoot, GAOZHI_PROJECT_FILE);
   const manifest = readProjectManifest(workspaceRoot);
   const associations = settings['workbench.editorAssociations'];
   if (associations !== undefined && (!associations || typeof associations !== 'object' || Array.isArray(associations))) {
