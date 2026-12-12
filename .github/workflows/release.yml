@@ -35,15 +35,44 @@ jobs:
       - name: 打包
         run: npx --yes @vscode/vsce package --no-dependencies --out "fangge-gaozhi-${GITHUB_REF_NAME#v}.vsix"
 
+      - name: 生成 Release 说明
+        run: |
+          # 只取 CHANGELOG 里「## [版本号]」到下一个标题之间的概要。
+          # 不要把整份 CHANGELOG 倒上去——各 beta 批次的内部细节不该给用户看。
+          node -e '
+            const fs = require("fs");
+            const ver = process.env.GITHUB_REF_NAME.replace(/^v/, "");
+            const lines = fs.readFileSync("CHANGELOG.md", "utf8").split("\n");
+            const start = lines.findIndex((l) => l.startsWith("## [" + ver + "]"));
+            const out = [];
+            if (start >= 0) {
+              for (let i = start + 1; i < lines.length; i++) {
+                if (/^#{2,3} /.test(lines[i])) break;
+                if (/^以下按开发批次/.test(lines[i])) continue;
+                out.push(lines[i]);
+              }
+            }
+            const summary = out.join("\n").trim();
+            if (!summary) {
+              console.error("CHANGELOG 里没有 " + ver + " 的概要段，用兜底说明");
+            }
+            fs.writeFileSync(
+              "release-notes.md",
+              (summary || "更新内容见仓库的 CHANGELOG.md。") +
+                "\n\n安装后重新加载窗口（Reload Window）生效。\n"
+            );
+          '
+
       - name: 发布 Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           vsix="fangge-gaozhi-${GITHUB_REF_NAME#v}.vsix"
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            # Release 已存在（例如手工建过）：只补附件，避免整个 workflow 失败
+            # Release 已存在（例如手工建过）：补附件并更新说明，避免整个 workflow 失败
             gh release upload "${GITHUB_REF_NAME}" "$vsix" --clobber
+            gh release edit "${GITHUB_REF_NAME}" --notes-file release-notes.md
           else
             gh release create "${GITHUB_REF_NAME}" "$vsix" \
-              --title "${GITHUB_REF_NAME}" --notes-file CHANGELOG.md --verify-tag
+              --title "${GITHUB_REF_NAME}" --notes-file release-notes.md --verify-tag
           fi
