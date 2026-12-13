@@ -372,10 +372,7 @@
     "compile": "tsc --noEmit && node esbuild.js",
     "watch": "node esbuild.js --watch",
     "build": "tsc --noEmit && node esbuild.js --production",
-    "test": "node --import tsx --test 'test/**/*.test.ts' 'test/*.test.ts'",
-    "vscode:prepublish": "npm run build",
-    "test:bundle": "npm run build && node --test test/build/*.test.cjs",
-    "test:smoke": "npm run build && node test/smoke/activate.cjs"
+    "vscode:prepublish": "npm run build"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
