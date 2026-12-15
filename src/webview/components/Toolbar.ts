@@ -43,6 +43,8 @@ export class EditorToolbar {
   private focusSeconds = POMODORO_FOCUS_SECONDS;
   private breakSeconds = POMODORO_BREAK_SECONDS;
   private pomodoroRemaining = POMODORO_FOCUS_SECONDS;
+  /** 本轮结束的时刻（毫秒时间戳）：剩余时间按它和当前时间算，不按 tick 次数扣 */
+  private pomodoroEndAt = 0;
   private pomodoroTimer: ReturnType<typeof setInterval> | undefined;
   private clockTimer: ReturnType<typeof setInterval> | undefined;
 
@@ -283,14 +285,22 @@ export class EditorToolbar {
       this.stopPomodoro();
       return;
     }
-    this.pomodoroTimer = setInterval(() => this.tickPomodoro(), 1000);
+    this.pomodoroEndAt = Date.now() + this.pomodoroRemaining * 1000;
+    // 轮询比 1 秒密一点，只为了显示跟着真实时钟走；剩余秒数按时间戳算，不是每响一次减一
+    this.pomodoroTimer = setInterval(() => this.tickPomodoro(), 250);
     this.renderPomodoro();
+  }
+
+  /** 剩余秒数：按真实时间算（向上取整，刚按下时仍是整分） */
+  private pomodoroRemainingFromClock(): number {
+    return Math.max(0, Math.ceil((this.pomodoroEndAt - Date.now()) / 1000));
   }
 
   private stopPomodoro(): void {
     if (this.pomodoroTimer) {
       clearInterval(this.pomodoroTimer);
       this.pomodoroTimer = undefined;
+      this.pomodoroRemaining = this.pomodoroRemainingFromClock();
     }
     this.renderPomodoro();
   }
@@ -303,14 +313,21 @@ export class EditorToolbar {
   }
 
   private tickPomodoro(): void {
-    this.pomodoroRemaining -= 1;
-    if (this.pomodoroRemaining > 0) {
-      this.renderPomodoro();
+    const remaining = this.pomodoroRemainingFromClock();
+    if (remaining > 0) {
+      if (remaining !== this.pomodoroRemaining) {
+        this.pomodoroRemaining = remaining;
+        this.renderPomodoro();
+      }
       return;
     }
 
+    this.pomodoroRemaining = 0;
     const finishedFocus = this.pomodoroMode === 'focus';
-    this.stopPomodoro();
+    if (this.pomodoroTimer) {
+      clearInterval(this.pomodoroTimer);
+      this.pomodoroTimer = undefined;
+    }
     this.pomodoroMode = finishedFocus ? 'break' : 'focus';
     this.pomodoroRemaining = finishedFocus ? this.breakSeconds : this.focusSeconds;
     this.renderPomodoro();

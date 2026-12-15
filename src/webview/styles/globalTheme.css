@@ -153,8 +153,9 @@ body {
 }
 
 .gaozhi-pomodoro.is-running {
-  border-color: var(--gaozhi-accent-color);
-  color: var(--gaozhi-accent-color);
+  border-color: var(--gaozhi-grid-primary);
+  color: var(--gaozhi-text-main);
+  font-weight: var(--gaozhi-font-weight-bold);
 }
 
 .gaozhi-pomodoro.is-break {
@@ -163,7 +164,7 @@ body {
 
 .gaozhi-pomodoro.is-break.is-running {
   border-color: var(--gaozhi-grid-primary);
-  color: var(--gaozhi-grid-primary);
+  color: var(--gaozhi-text-muted);
 }
 
 .gaozhi-btn {
