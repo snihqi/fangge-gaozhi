@@ -15,9 +15,13 @@ export interface GaozhiProjectManifest {
   version: number;
   title: string;
   files: string[];
+  /** 文件夹的显示顺序（相对路径的深度优先序列）；缺省时按稿序里各卷第一次出现排 */
+  dirOrder?: string[];
   config?: Partial<GaozhiConfig>;
   enabled?: boolean;
   previousSettings?: { enabled?: unknown; associations: Record<string, unknown> };
+  /** 只是读失败时的内存标记（.gaozhi.json 格式有误）；不会写回文件 */
+  unreadable?: boolean;
 }
 
 const IGNORED_DIRS = new Set([
@@ -30,6 +34,11 @@ const IGNORED_DIRS = new Set([
   'docs',
 ]);
 
+/** 原稿树与扫描会跳过的文件夹名（依赖 / 构建 / 文档目录），新建和重命名时不要用它们 */
+export function isIgnoredFolderName(name: string): boolean {
+  return IGNORED_DIRS.has(name);
+}
+
 const IGNORED_FILES = new Set([
   'README.md',
   'CHANGELOG.md',
@@ -37,6 +46,27 @@ const IGNORED_FILES = new Set([
   'CLAUDE.md',
   'LICENSE.md',
 ]);
+
+/**
+ * 稿件在扩展外被移动 / 改名后，判断旧路径是否还算「同一本书」的记录：
+ * - 旧路径在当前写作文件夹内：同书内部移动，算；
+ * - 旧路径不在当前写作文件夹内：只有沿着旧章节逐级向上，已经找不到仍在原处的
+ *   写作文件夹（含 .gaozhi.json 的目录，即整本书被搬走或改名）时才算；
+ *   旧写作文件夹还在原处（只删了某章或某卷）时不算，避免把别的书的记录接过来。
+ */
+export function isSameBookOrMoved(oldPath: string, workspaceRoot: string): boolean {
+  const rel = path.relative(workspaceRoot, oldPath);
+  const outside = rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+  if (rel !== '' && !outside) return true;
+  let dir = path.dirname(oldPath);
+  while (true) {
+    if (fs.existsSync(path.join(dir, GAOZHI_PROJECT_FILE))) return false;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return true;
+}
 
 /**
  * 対象ディレクトリ直下に .gaozhi.json が存在するか、または .vscode/settings.json で有効化されているか判定する
@@ -100,6 +130,30 @@ export function scanManuscriptFiles(
 }
 
 /**
+ * ワークスペース内のディレクトリ一覧（相対 POSIX 路径）。
+ * 原稿树用它显示文件夹（包括刚建好、还没有章节的空文件夹）；跳过隐藏目录与常见非稿件目录。
+ */
+export function listManuscriptFolders(workspaceRoot: string, subDir: string = ''): string[] {
+  const fullDir = path.join(workspaceRoot, subDir);
+  if (!fs.existsSync(fullDir)) return [];
+  const results: string[] = [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(fullDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name)) continue;
+    const relPath = subDir ? `${subDir}/${entry.name}` : entry.name;
+    results.push(relPath);
+    results.push(...listManuscriptFolders(workspaceRoot, relPath));
+  }
+  return results.sort((a, b) => a.localeCompare(b, 'ja'));
+}
+
+/**
  * .gaozhi.json を読み込む（存在しない場合はデフォルト値を返す）
  */
 export function readProjectManifest(workspaceRoot: string): GaozhiProjectManifest {
@@ -108,18 +162,32 @@ export function readProjectManifest(workspaceRoot: string): GaozhiProjectManifes
 
   if (fs.existsSync(manifestPath)) {
     try {
-      const raw = fs.readFileSync(manifestPath, 'utf-8');
-      const data = JSON.parse(raw) as Partial<GaozhiProjectManifest>;
+      const raw = fs.readFileSync(manifestPath, 'utf-8').replace(/^\uFEFF/, '');
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('清单不是对象');
+      }
+      const data = parsed as Partial<GaozhiProjectManifest>;
       return {
         version: data.version ?? 1,
         title: typeof data.title === 'string' ? data.title : defaultTitle,
-        files: Array.isArray(data.files) ? data.files : [],
+        files: Array.isArray(data.files) ? data.files.filter((f): f is string => typeof f === 'string') : [],
+        dirOrder: Array.isArray(data.dirOrder)
+          ? data.dirOrder.filter((p): p is string => typeof p === 'string')
+          : undefined,
         config: data.config ?? {},
         enabled: data.enabled,
         previousSettings: data.previousSettings,
       };
     } catch {
-      // パース失敗時はフォールバック
+      // 格式坏了：给出内存里的默认结构，但标记 unreadable，保证不把原文件覆盖掉
+      return {
+        version: 1,
+        title: defaultTitle,
+        files: [],
+        config: {},
+        unreadable: true,
+      };
     }
   }
 
@@ -138,8 +206,12 @@ export function writeProjectManifest(
   workspaceRoot: string,
   manifest: GaozhiProjectManifest
 ): void {
+  if (manifest.unreadable) {
+    throw new Error('.gaozhi.json 格式有误，未改写该文件；请先修正它。');
+  }
   const manifestPath = path.join(workspaceRoot, GAOZHI_PROJECT_FILE);
-  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf-8');
+  const { unreadable: _ignored, ...clean } = manifest;
+  fs.writeFileSync(manifestPath, JSON.stringify(clean, null, 2) + '\n', 'utf-8');
 }
 
 /**
@@ -164,44 +236,19 @@ export function getOrderedManuscriptFiles(workspaceRoot: string, includeMarkdown
   }
 
   if (
+    !manifest.unreadable &&
     fs.existsSync(path.join(workspaceRoot, GAOZHI_PROJECT_FILE)) &&
     JSON.stringify(ordered) !== JSON.stringify(manifest.files)
   ) {
     manifest.files = ordered;
-    writeProjectManifest(workspaceRoot, manifest);
+    try {
+      writeProjectManifest(workspaceRoot, manifest);
+    } catch {
+      // 清单只读 / 被占用时不能让读取和原稿树一起失败；磁盘内容本身照常返回
+    }
   }
 
   return ordered;
-}
-
-/**
- * 原稿ツリー内のファイル順序を上下に移動する
- */
-export function moveManuscriptFileOrder(
-  workspaceRoot: string,
-  relativeFilePath: string,
-  direction: 'up' | 'down',
-  includeMarkdown: boolean = false
-): string[] {
-  const files = getOrderedManuscriptFiles(workspaceRoot, includeMarkdown);
-  const idx = files.indexOf(relativeFilePath);
-  if (idx === -1) {
-    return files;
-  }
-  const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
-  if (targetIdx < 0 || targetIdx >= files.length) {
-    return files;
-  }
-
-  const swapped = [...files];
-  const temp = swapped[idx];
-  swapped[idx] = swapped[targetIdx];
-  swapped[targetIdx] = temp;
-
-  const manifest = readProjectManifest(workspaceRoot);
-  manifest.files = swapped;
-  writeProjectManifest(workspaceRoot, manifest);
-  return swapped;
 }
 
 /**
@@ -233,6 +280,9 @@ export function enableGaozhiInFolder(
   const settingsPath = path.join(vscodeDir, 'settings.json');
   const { text, settings } = readSettings(settingsPath);
   const manifest = readProjectManifest(workspaceRoot);
+  if (manifest.unreadable) {
+    throw new Error('.gaozhi.json 格式有误，请先修正该文件，再启用写作项目。');
+  }
   const associations = settings['workbench.editorAssociations'];
   if (associations !== undefined && (!associations || typeof associations !== 'object' || Array.isArray(associations))) {
     throw new Error('请检查 workbench.editorAssociations 的格式。');
@@ -304,7 +354,7 @@ export function syncGaozhiAssociations(workspaceRoot: string, includeMarkdown: b
     return false;
   }
   const manifest = readProjectManifest(workspaceRoot);
-  if (!manifest.enabled) {
+  if (manifest.unreadable || !manifest.enabled) {
     return false;
   }
   const { text, settings } = readSettings(settingsPath);
@@ -322,7 +372,11 @@ export function syncGaozhiAssociations(workspaceRoot: string, includeMarkdown: b
   const merged = mergeManuscriptOrder(manifest.files, scanManuscriptFiles(workspaceRoot, '', includeMarkdown));
   if (JSON.stringify(merged) !== JSON.stringify(manifest.files)) {
     manifest.files = merged;
-    writeProjectManifest(workspaceRoot, manifest);
+    try {
+      writeProjectManifest(workspaceRoot, manifest);
+    } catch {
+      // 清单只读 / 被占用时不让关联同步失败；原文件保持不变
+    }
   }
   return true;
 }
@@ -330,6 +384,9 @@ export function syncGaozhiAssociations(workspaceRoot: string, includeMarkdown: b
 export function disableGaozhiInFolder(workspaceRoot: string): void {
   const settingsPath = path.join(workspaceRoot, '.vscode', 'settings.json');
   const manifest = readProjectManifest(workspaceRoot);
+  if (manifest.unreadable) {
+    throw new Error('.gaozhi.json 格式有误，请先修正该文件，再取消写作项目设置。');
+  }
   if (fs.existsSync(settingsPath)) {
     const { text, settings } = readSettings(settingsPath);
     const current = settings['workbench.editorAssociations'];

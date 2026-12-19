@@ -7,11 +7,11 @@ const production = process.argv.includes('--production');
 const watch = process.argv.includes('--watch');
 
 function copyCss() {
-  const srcCss = path.join(__dirname, 'src', 'webview', 'styles', 'globalTheme.css');
   const distDir = path.join(__dirname, 'dist');
   if (!fs.existsSync(distDir)) {
     fs.mkdirSync(distDir, { recursive: true });
   }
+  const srcCss = path.join(__dirname, 'src', 'webview', 'styles', 'globalTheme.css');
   if (fs.existsSync(srcCss)) {
     fs.copyFileSync(srcCss, path.join(distDir, 'globalTheme.css'));
   }

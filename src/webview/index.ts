@@ -164,12 +164,13 @@ class GaozhiWebviewApp {
       if (this.findMatches.length > 0) this.highlightMatches();
     };
 
-    // 窗口尺寸变化时，若处于「适应窗口」模式则重新计算倍率
+    // 窗口尺寸变化时：纸张居中位置会变，输入框要重新贴到当前格；「适应窗口」还要重算倍率
     this.fitResizeObserver = new ResizeObserver(() => {
-      if ((this.config.zoom ?? 1) !== 0) {
-        return;
-      }
-      requestAnimationFrame(() => this.computeFitZoom());
+      requestAnimationFrame(() => {
+        const activeCell = this.sheetRenderer.getActiveCellElement();
+        if (activeCell) this.inputController.positionAtCell(activeCell);
+        if ((this.config.zoom ?? 1) === 0) this.computeFitZoom();
+      });
     });
     this.fitResizeObserver.observe(this.sheetRenderer.getViewportElement());
 
@@ -203,6 +204,9 @@ class GaozhiWebviewApp {
         this.refreshCursorOnly();
       },
       onSelectAll: () => this.selectAllCells(),
+      repositionInput: () => {
+        this.inputController?.positionAtCell(this.sheetRenderer.getActiveCellElement());
+      },
     });
 
     this.findBar = new FindBar(rootContainer, {
@@ -379,7 +383,10 @@ class GaozhiWebviewApp {
         this.reportedCursorOffset = this.cursorRawOffset;
         this.refreshLayout(true, true);
         this.computeFitZoom();
-        this.sheetRenderer.getActiveCellElement()?.scrollIntoView({ block: 'center', inline: 'center' });
+        const activeCell = this.sheetRenderer.getActiveCellElement();
+        activeCell?.scrollIntoView({ block: 'center', inline: 'center' });
+        // 滚动 / 居中后格子位置变了，把输入框再贴一次（输入法候选框按它定位）
+        if (activeCell) this.inputController.positionAtCell(activeCell);
         this.sheetRenderer.refreshInkAfterFonts();
         break;
       }

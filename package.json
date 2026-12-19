@@ -2,7 +2,7 @@
   "name": "fangge-gaozhi",
   "displayName": "方格稿纸",
   "description": "在方格稿纸（400 字/页，20×20）上直接写作的 VS Code 扩展。竖排/横排、中文标点禁则（避头尾）、首行缩进两格、字数与页数统计、原稿树管理、排版 HTML 导出。",
-  "version": "1.0.5",
+  "version": "1.1.0",
   "publisher": "yxl",
   "license": "MIT",
   "engines": {
@@ -69,7 +69,7 @@
       },
       {
         "command": "gaozhi.exportCombinedHtml",
-        "title": "合并原稿树全部内容并导出排版 HTML / PDF",
+        "title": "导出全书排版（HTML / PDF）",
         "category": "方格稿纸 Gaozhi"
       },
       {
@@ -84,21 +84,62 @@
         "category": "方格稿纸 Gaozhi"
       },
       {
-        "command": "gaozhi.moveFileUp",
-        "title": "上移稿件顺序",
-        "icon": "$(arrow-up)",
-        "category": "方格稿纸 Gaozhi"
-      },
-      {
-        "command": "gaozhi.moveFileDown",
-        "title": "下移稿件顺序",
-        "icon": "$(arrow-down)",
-        "category": "方格稿纸 Gaozhi"
-      },
-      {
         "command": "gaozhi.refreshTree",
         "title": "刷新原稿树",
         "icon": "$(refresh)",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.openTreeItem",
+        "title": "打开章节",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.revealTreeItemInOS",
+        "title": "在文件管理器中显示",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.copyTreeItemPath",
+        "title": "复制路径",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.renameTreeItem",
+        "title": "重命名…",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.deleteTreeItems",
+        "title": "删除（移到废纸篓 / 回收站）",
+        "icon": "$(trash)",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.newManuscriptFile",
+        "title": "新建章节",
+        "icon": "$(new-file)",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.newManuscriptFolder",
+        "title": "新建文件夹",
+        "icon": "$(new-folder)",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.mergeManuscriptFiles",
+        "title": "合并所选章节…",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.exportProjectMergedText",
+        "title": "全书合并导出为 TXT / MD…",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.exportFolderMergedText",
+        "title": "合并导出为 TXT / MD…",
         "category": "方格稿纸 Gaozhi"
       },
       {
@@ -126,7 +167,7 @@
       "activitybar": [
         {
           "id": "gaozhi-sheet-sidebar",
-          "title": "稿纸 (方格稿纸)",
+          "title": "方格稿纸",
           "icon": "assets/sidebar-icon.svg"
         }
       ]
@@ -135,7 +176,7 @@
       "gaozhi-sheet-sidebar": [
         {
           "id": "gaozhi.manuscriptTree",
-          "name": "原稿树 (Manuscripts)",
+          "name": "原稿树",
           "when": "gaozhi.isFolderEnabled"
         },
         {
@@ -159,21 +200,76 @@
           "group": "navigation@1"
         },
         {
-          "command": "gaozhi.exportCombinedHtml",
+          "command": "gaozhi.newManuscriptFile",
           "when": "view == gaozhi.manuscriptTree",
           "group": "navigation@2"
+        },
+        {
+          "command": "gaozhi.newManuscriptFolder",
+          "when": "view == gaozhi.manuscriptTree",
+          "group": "navigation@3"
+        },
+        {
+          "command": "gaozhi.exportCombinedHtml",
+          "when": "view == gaozhi.manuscriptTree",
+          "group": "overflow@1"
+        },
+        {
+          "command": "gaozhi.exportProjectMergedText",
+          "when": "view == gaozhi.manuscriptTree",
+          "group": "overflow@2"
+        },
+        {
+          "command": "gaozhi.mergeManuscriptFiles",
+          "when": "view == gaozhi.manuscriptTree && gaozhi.treeMultiSelected",
+          "group": "overflow@3"
         }
       ],
       "view/item/context": [
         {
-          "command": "gaozhi.moveFileUp",
+          "command": "gaozhi.openTreeItem",
           "when": "view == gaozhi.manuscriptTree && viewItem == manuscriptFile",
-          "group": "inline@1"
+          "group": "0_open@1"
         },
         {
-          "command": "gaozhi.moveFileDown",
-          "when": "view == gaozhi.manuscriptTree && viewItem == manuscriptFile",
-          "group": "inline@2"
+          "command": "gaozhi.revealTreeItemInOS",
+          "when": "view == gaozhi.manuscriptTree && viewItem =~ /^manuscript(File|Folder)$/",
+          "group": "0_open@2"
+        },
+        {
+          "command": "gaozhi.copyTreeItemPath",
+          "when": "view == gaozhi.manuscriptTree && viewItem =~ /^manuscript(File|Folder)$/",
+          "group": "0_open@3"
+        },
+        {
+          "command": "gaozhi.newManuscriptFile",
+          "when": "view == gaozhi.manuscriptTree && viewItem == manuscriptFolder",
+          "group": "1_new@1"
+        },
+        {
+          "command": "gaozhi.newManuscriptFolder",
+          "when": "view == gaozhi.manuscriptTree && viewItem == manuscriptFolder",
+          "group": "1_new@2"
+        },
+        {
+          "command": "gaozhi.renameTreeItem",
+          "when": "view == gaozhi.manuscriptTree && viewItem =~ /^manuscript(File|Folder)$/",
+          "group": "5_edit@1"
+        },
+        {
+          "command": "gaozhi.deleteTreeItems",
+          "when": "view == gaozhi.manuscriptTree && viewItem =~ /^manuscript(File|Folder)$/",
+          "group": "5_edit@2"
+        },
+        {
+          "command": "gaozhi.mergeManuscriptFiles",
+          "when": "view == gaozhi.manuscriptTree && viewItem == manuscriptFile && gaozhi.treeMultiSelected",
+          "group": "6_merge@1"
+        },
+        {
+          "command": "gaozhi.exportFolderMergedText",
+          "when": "view == gaozhi.manuscriptTree && viewItem == manuscriptFolder",
+          "group": "9_export@1"
         }
       ],
       "editor/title": [

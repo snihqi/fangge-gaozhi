@@ -24,6 +24,8 @@ export interface InputControllerCallbacks {
   onTextEdited: (newText: string, newCursorOffset: number) => void;
   onCursorMoved: (newCoords: GridCursorCoords, extendSelection: boolean) => void;
   onSelectAll: () => void;
+  /** 输入 / 组字前把输入框重新贴到当前格（确保输入法拿到最新光标矩形） */
+  repositionInput?: () => void;
 }
 
 export class GridInputController {
@@ -68,6 +70,7 @@ export class GridInputController {
 
   private bindEvents(): void {
     this.textarea.addEventListener('compositionstart', () => {
+      this.callbacks.repositionInput?.();
       this.isComposing = true;
       this.textarea.classList.add('is-composing');
     });
@@ -145,6 +148,8 @@ export class GridInputController {
     });
 
     this.textarea.addEventListener('keydown', (e: KeyboardEvent) => {
+      // 某些输入法在首个组字键按下时就会查询光标矩形，先确保输入框已贴在当前格
+      this.callbacks.repositionInput?.();
       if (this.isComposing || e.isComposing) {
         return;
       }

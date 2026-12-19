@@ -96,6 +96,9 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
   /** 选区字数变化时通知外部（用于状态栏显示「选中 N 字」） */
   public onSelectionStats?: (chars: number | null) => void;
 
+  /** 活动稿纸标签变化时通知外部（切标签 / 切到别的编辑器）；参数是当前活动文档 */
+  public onActiveDocumentChanged?: (document: vscode.TextDocument | undefined) => void;
+
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly onDocumentUpdated: (doc: vscode.TextDocument) => void
@@ -319,8 +322,10 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
       if (webviewPanel.active) {
         this.activeDocument = document;
         this.onDocumentUpdated(document);
+        this.onActiveDocumentChanged?.(document);
       } else if (this.activeDocument === document) {
         this.activeDocument = undefined;
+        this.onActiveDocumentChanged?.(undefined);
       }
     });
 
