@@ -25,7 +25,7 @@ export interface ManuscriptStats {
 /**
  * JS 里 `\s` 等价的白名单（字符码点）。
  * 原来是对每个 token 跑 /^[\s\u3000]+$/，140 万字要跑 140 万次正则；
- * 这里按码点直接判，结果完全相同（test/core/core.test.ts 有逐码点对照）。
+ * 这里按码点直接判，结果与正则口径逐码点一致。
  */
 const WHITESPACE_CODES = new Set([
   0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x20, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
@@ -89,12 +89,20 @@ export class LineCounter {
   /** 每段占几行 */
   private counts: number[] = [];
   private lines = 0;
+  private effectiveChars = 0;
+  private charsWithSpaces = 0;
 
   public count(
     text: string,
     charsPerLine: number = 20,
     linesPerPage: number = 20
-  ): { layoutLines: number; layoutPages: number; paragraphCount: number } {
+  ): {
+    layoutLines: number;
+    layoutPages: number;
+    paragraphCount: number;
+    effectiveChars: number;
+    charsWithSpaces: number;
+  } {
     const sameGrid =
       Object.is(charsPerLine, this.requestedCpl) && Object.is(linesPerPage, this.requestedLpp);
     if (this.starts.length > 0 && sameGrid) {
@@ -108,11 +116,19 @@ export class LineCounter {
     return this.result();
   }
 
-  private result(): { layoutLines: number; layoutPages: number; paragraphCount: number } {
+  private result(): {
+    layoutLines: number;
+    layoutPages: number;
+    paragraphCount: number;
+    effectiveChars: number;
+    charsWithSpaces: number;
+  } {
     return {
       layoutLines: this.lines,
       layoutPages: Math.max(1, Math.ceil(this.lines / this.lpp)),
       paragraphCount: this.starts.length,
+      effectiveChars: this.effectiveChars,
+      charsWithSpaces: this.charsWithSpaces,
     };
   }
 
@@ -129,6 +145,9 @@ export class LineCounter {
       counts.push(n);
       lines += n;
     }
+    const chars = countChars(text);
+    this.effectiveChars = chars.effectiveChars;
+    this.charsWithSpaces = chars.charsWithSpaces;
     this.text = text;
     this.requestedCpl = charsPerLine;
     this.requestedLpp = linesPerPage;
@@ -197,6 +216,10 @@ export class LineCounter {
     const tailStarts: number[] = [];
     for (let i = last + 1; i < S.length; i++) tailStarts.push(S[i] + delta);
 
+    const oldChars = countChars(this.text.slice(start, oldEnd));
+    const newChars = countChars(newText.slice(start, newEnd));
+    this.effectiveChars += newChars.effectiveChars - oldChars.effectiveChars;
+    this.charsWithSpaces += newChars.charsWithSpaces - oldChars.charsWithSpaces;
     this.starts = S.slice(0, first).concat(newStarts, tailStarts);
     this.counts = C.slice(0, first).concat(newCounts, C.slice(last + 1));
     this.lines += newSum - oldSum;
@@ -228,13 +251,12 @@ export function countManuscript(
     };
   }
 
-  const chars = countChars(text);
   const layout = counter.count(text, charsPerLine, linesPerPage);
-  const sheets400 = chars.charsWithSpaces === 0 ? 0 : Math.ceil(chars.charsWithSpaces / 400);
+  const sheets400 = layout.charsWithSpaces === 0 ? 0 : Math.ceil(layout.charsWithSpaces / 400);
 
   return {
-    effectiveChars: chars.effectiveChars,
-    charsWithSpaces: chars.charsWithSpaces,
+    effectiveChars: layout.effectiveChars,
+    charsWithSpaces: layout.charsWithSpaces,
     sheets400,
     layoutPages: layout.layoutPages,
     layoutLines: layout.layoutLines,

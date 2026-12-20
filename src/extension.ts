@@ -18,6 +18,7 @@ import {
   ManuscriptTreeProvider,
 } from './providers/manuscriptTreeProvider';
 import { StatusBarCounterProvider } from './providers/statusBarProvider';
+import { WritingClockProvider } from './providers/writingClockProvider';
 import { pickStatusUri } from './providers/statusTarget';
 import { CompareHostToWebviewMessage, CompareWebviewToHostMessage } from './core/theme';
 import { BackupSnapshot, BackupStore, matchesSavedFile } from './services/backupService';
@@ -39,7 +40,7 @@ import {
   writeProjectManifest,
 } from './services/workspaceService';
 
-const STATUS_UPDATE_DELAY_MS = 300;
+const STATUS_UPDATE_DELAY_MS = 30;
 const BACKUP_DELAY_MS = 1500;
 const BACKUP_SCHEME = 'gaozhi-backup';
 
@@ -136,6 +137,8 @@ async function writeManuscript(document: vscode.TextDocument, nextText: string):
 
 export function activate(context: vscode.ExtensionContext): void {
   const statusBar = new StatusBarCounterProvider();
+  const writingClock = new WritingClockProvider(readGaozhiConfigFromVscode());
+  let pomodoroStatusMessage: vscode.Disposable | undefined;
   let manuscriptTreeView: vscode.TreeView<ManuscriptTreeItem> | undefined;
   const backupStore = new BackupStore(path.join(context.globalStorageUri.fsPath, 'backups'));
 
@@ -209,6 +212,12 @@ export function activate(context: vscode.ExtensionContext): void {
   );
   let folderEnabled = false;
 
+  /** 当前活动标签页是否是稿纸编辑器（番茄钟只在稿纸页面显示） */
+  const activeTabIsGaozhi = (): boolean => {
+    const input = vscode.window.tabGroups.activeTabGroup?.activeTab?.input;
+    return input instanceof vscode.TabInputCustom && input.viewType === EDITOR_VIEW_TYPE;
+  };
+
   const syncFolderContext = () => {
     const root = getPrimaryWorkspaceRoot();
     folderEnabled = Boolean(root && isFolderGaozhiEnabled(root));
@@ -218,6 +227,8 @@ export function activate(context: vscode.ExtensionContext): void {
       folderEnabled
     );
     statusBar.setFolderEnabled(folderEnabled);
+    writingClock.setFolderEnabled(folderEnabled);
+    writingClock.setPaperActive(activeTabIsGaozhi());
     treeProvider.refresh();
   };
 
@@ -286,11 +297,20 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const handleDocumentUpdated = (doc: vscode.TextDocument | undefined) => {
     ensureBackupFollowed(doc);
+    const paperActive = activeTabIsGaozhi();
+    writingClock.setPaperActive(paperActive);
+    if (paperActive && pomodoroStatusMessage) {
+      pomodoroStatusMessage.dispose();
+      pomodoroStatusMessage = undefined;
+    }
     if (statusTimer) clearTimeout(statusTimer);
     statusTimer = setTimeout(() => {
       statusTimer = undefined;
       const cfg = readGaozhiConfigFromVscode();
-      statusBar.updateForDocument(doc, cfg.charsPerLine, cfg.linesPerPage);
+      // 到点再按当前活动标签取文档，后台稿纸的改动/配置事件不能改写状态栏归属
+      const current = resolveStatusDocument();
+      statusBar.updateForDocument(current, cfg.charsPerLine, cfg.linesPerPage);
+      editorProvider.requestPageStatus();
     }, STATUS_UPDATE_DELAY_MS);
   };
 
@@ -1250,14 +1270,73 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
-  // 导出只有两条入口：状态栏点击与命令（原来还有一条 webview → 宿主的 REQUEST_EXPORT，
-  // webview 从来没发过，已连同构造参数一起删掉）
+  // 导出入口在原稿树菜单、命令面板与合并导出命令；状态栏字数统计点击改为弹出统计浮层
   editorProvider = new GaozhiEditorProvider(context, handleDocumentUpdated);
 
-  editorProvider.onSelectionStats = (chars) => statusBar.setSelectionChars(chars);
+  editorProvider.onSelectionStats = (chars, docUri) => statusBar.setSelectionChars(chars, docUri);
 
   editorProvider.onActiveDocumentChanged = () => {
     scheduleTreeSelectionSync();
+  };
+
+  // 稿纸里按 Esc：恢复顶栏，并退出 VS Code 内置 Zen 模式（若禅模式已关，退出命令是空操作）
+  editorProvider.onExitZen = () => {
+    editorProvider.setToolbarHidden(false);
+    editorProvider.focusActiveEditor();
+    void vscode.commands.executeCommand('workbench.action.exitZenMode').then(() => {
+      editorProvider.focusActiveEditor();
+    });
+  };
+
+  const toggleZenMode = async () => {
+    editorProvider.setToolbarHidden(!editorProvider.isToolbarHidden());
+    await vscode.commands.executeCommand('workbench.action.toggleZenMode');
+    editorProvider.focusActiveEditor();
+  };
+
+  // 右键菜单「进入禅模式」：走与命令 / 快捷键相同的切换逻辑
+  editorProvider.onEnterZen = () => {
+    void toggleZenMode();
+  };
+
+  // 稿纸滚动 / 重排后上报当前页，状态栏显示「当前/总页数」
+  editorProvider.onPageStatus = (docUri, current, total) => {
+    statusBar.setPageStatus(docUri, current, total);
+  };
+
+  let pomodoroFeedbackSeq = 0;
+  /** 清掉旧提醒条、挂起提醒与状态栏兜底，避免旧按钮对新阶段反向暂停 */
+  const dismissPomodoroFeedback = () => {
+    pomodoroFeedbackSeq++;
+    pomodoroStatusMessage?.dispose();
+    pomodoroStatusMessage = undefined;
+    editorProvider.dismissPomodoroFeedback();
+  };
+
+  // 番茄钟一轮结束：稿纸内顶部提醒（禅模式也能看到）；投递失败/非前台时退回状态栏消息
+  writingClock.onFinished = (next, focusMin, breakMin) => {
+    const seq = ++pomodoroFeedbackSeq;
+    const showFallback = () => {
+      if (seq !== pomodoroFeedbackSeq) return;
+      pomodoroStatusMessage?.dispose();
+      pomodoroStatusMessage = vscode.window.setStatusBarMessage(
+        next === 'break'
+          ? `专注 ${focusMin} 分钟结束，休息 ${breakMin} 分钟`
+          : '休息结束，开始下一轮专注',
+        15000
+      );
+    };
+    void editorProvider.notifyPomodoroFinished(next, focusMin, breakMin).then(
+      (shown) => {
+        if (!shown) showFallback();
+      },
+      () => showFallback()
+    );
+  };
+  editorProvider.onPomodoroStartNext = () => {
+    dismissPomodoroFeedback();
+    writingClock.startIfIdle();
+    editorProvider.focusActiveEditor();
   };
 
   // ── 原稿ツリー（入力のたびではなく、保存・ファイル増減・設定変更時に更新） ──
@@ -1273,6 +1352,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     statusBar,
+    writingClock,
     manuscriptWatcher,
     manifestWatcher,
     manuscriptWatcher.onDidCreate(() => treeProvider.refresh()),
@@ -1382,6 +1462,11 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       }
     ),
+    vscode.commands.registerCommand('gaozhi.showWordStats', async () => {
+      const snapshot = statusBar.getSnapshot();
+      if (!snapshot) return;
+      if (!(await editorProvider.showStatsPanel(snapshot))) statusBar.showDetails();
+    }),
     vscode.commands.registerCommand('gaozhi.exportHtml', async () => {
       const doc =
         editorProvider.getActiveDocument() ??
@@ -1451,9 +1536,24 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('gaozhi.refreshTree', () => {
       treeProvider.refresh();
     }),
-    // 无干扰写作：调用 VS Code 内置的禅模式（隐藏侧栏、活动栏、标签页，可选全屏）
-    vscode.commands.registerCommand('gaozhi.toggleZen', async () => {
-      await vscode.commands.executeCommand('workbench.action.toggleZenMode');
+    // 无干扰写作：调用 VS Code 内置的 Zen 模式（隐藏侧栏、活动栏、标签页），同时把稿纸顶栏收起
+    vscode.commands.registerCommand('gaozhi.toggleZen', toggleZenMode),
+
+    // 番茄钟：点击状态栏弹出操作菜单；这两条命令保留给快捷键与命令面板
+    vscode.commands.registerCommand('gaozhi.pomodoroMenu', async () => {
+      dismissPomodoroFeedback();
+      await writingClock.openMenu();
+      editorProvider.focusActiveEditor();
+    }),
+    vscode.commands.registerCommand('gaozhi.togglePomodoro', () => {
+      dismissPomodoroFeedback();
+      writingClock.togglePomodoro();
+      editorProvider.focusActiveEditor();
+    }),
+    vscode.commands.registerCommand('gaozhi.resetPomodoro', () => {
+      dismissPomodoroFeedback();
+      writingClock.resetPomodoro();
+      editorProvider.focusActiveEditor();
     }),
 
     // 「整理」菜单对应的三个命令（也可自行绑快捷键）
@@ -1533,6 +1633,13 @@ export function activate(context: vscode.ExtensionContext): void {
           syncGaozhiAssociations(syncRoot, includeMarkdownFiles());
         }
         treeProvider.refresh();
+      }
+      if (
+        e.affectsConfiguration('gaozhi.pomodoro.focusMinutes') ||
+        e.affectsConfiguration('gaozhi.pomodoro.breakMinutes')
+      ) {
+        dismissPomodoroFeedback();
+        writingClock.applyConfig(readGaozhiConfigFromVscode());
       }
     }),
     vscode.workspace.onDidChangeWorkspaceFolders(syncFolderContext),

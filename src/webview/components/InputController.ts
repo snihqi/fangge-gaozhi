@@ -120,31 +120,21 @@ export class GridInputController {
       }
     });
 
-    // copy / cut 必须像 Backspace / Delete / Enter / 打字一样检查 hasMultiSelection：
+    // copy / cut 必须像 Backspace / Delete / Enter / 打字一样检查选区：
     // 光标落在有字的格子上、并没有选中任何东西时，getSelectionInfo 也会返回那一格的字
     // （rawEnd > rawStart），不检查的话无选区按 Cmd+X 会把光标下的字剪走、Cmd+C 会改写剪贴板。
     this.textarea.addEventListener('copy', (e: ClipboardEvent) => {
-      const sel = this.callbacks.getSelectionInfo();
-      if (sel.hasMultiSelection && sel.rawEnd > sel.rawStart) {
+      this.copySelection((text) => {
         e.preventDefault();
-        const rawSlice = this.callbacks
-          .getText()
-          .slice(sel.rawStart, sel.rawEnd);
-        e.clipboardData?.setData('text/plain', rawSlice);
-      }
+        e.clipboardData?.setData('text/plain', text);
+      });
     });
 
     this.textarea.addEventListener('cut', (e: ClipboardEvent) => {
-      const sel = this.callbacks.getSelectionInfo();
-      if (sel.hasMultiSelection && sel.rawEnd > sel.rawStart) {
+      this.cutSelection((text) => {
         e.preventDefault();
-        const fullText = this.callbacks.getText();
-        const rawSlice = fullText.slice(sel.rawStart, sel.rawEnd);
-        e.clipboardData?.setData('text/plain', rawSlice);
-        const newText =
-          fullText.slice(0, sel.rawStart) + fullText.slice(sel.rawEnd);
-        this.callbacks.onTextEdited(newText, sel.rawStart);
-      }
+        e.clipboardData?.setData('text/plain', text);
+      });
     });
 
     this.textarea.addEventListener('keydown', (e: KeyboardEvent) => {
@@ -277,6 +267,81 @@ export class GridInputController {
         return;
       }
     });
+  }
+
+  /** 当前是否真的选中了多格（不是光标所在的那一格） */
+  public hasSelection(): boolean {
+    const sel = this.callbacks.getSelectionInfo();
+    return sel.hasMultiSelection && sel.rawEnd > sel.rawStart;
+  }
+
+  /** 当前选区范围；没有选区时返回光标所在的原始偏移范围 */
+  public getSelectionContext(): { rawStart: number; rawEnd: number } {
+    const sel = this.callbacks.getSelectionInfo();
+    if (sel.hasMultiSelection && sel.rawEnd > sel.rawStart) {
+      return { rawStart: sel.rawStart, rawEnd: sel.rawEnd };
+    }
+    const offset = this.callbacks.getCursorOffset();
+    return { rawStart: offset, rawEnd: offset };
+  }
+
+  /** 菜单剪切：只在宿主确认写剪贴板成功后删除指定范围；校验范围仍在 */
+  public removeRange(rawStart: number, rawEnd: number): boolean {
+    const fullText = this.callbacks.getText();
+    if (rawStart < 0 || rawEnd <= rawStart || rawEnd > fullText.length) return false;
+    const newText = fullText.slice(0, rawStart) + fullText.slice(rawEnd);
+    this.callbacks.onTextEdited(newText, rawStart);
+    return true;
+  }
+
+  /** 菜单「复制」：把选中原文交给 sink；无选区时返回 false */
+  public copySelection(sink: (text: string) => void): boolean {
+    const sel = this.callbacks.getSelectionInfo();
+    if (!sel.hasMultiSelection || sel.rawEnd <= sel.rawStart) {
+      return false;
+    }
+    sink(this.callbacks.getText().slice(sel.rawStart, sel.rawEnd));
+    return true;
+  }
+
+  /** 菜单「剪切」：先交原文给 sink，再从稿纸删掉选区；无选区时不动 */
+  public cutSelection(sink: (text: string) => void): boolean {
+    const sel = this.callbacks.getSelectionInfo();
+    if (!sel.hasMultiSelection || sel.rawEnd <= sel.rawStart) {
+      return false;
+    }
+    const fullText = this.callbacks.getText();
+    sink(fullText.slice(sel.rawStart, sel.rawEnd));
+    const newText = fullText.slice(0, sel.rawStart) + fullText.slice(sel.rawEnd);
+    this.callbacks.onTextEdited(newText, sel.rawStart);
+    return true;
+  }
+
+  /** 菜单「粘贴」：与键盘粘贴相同，规范化换行后插到选区 / 光标处 */
+  public insertPlainText(text: string): void {
+    const normalized = text.replace(/\r\n?/g, '\n');
+    if (normalized) {
+      this.commitInputText(normalized);
+    }
+  }
+
+  /** 菜单粘贴按请求时捕获的范围插入（等待剪贴板期间只移动了光标也不应改落点） */
+  public insertPlainTextAt(text: string, rawStart: number, rawEnd: number): void {
+    const normalized = text.replace(/\r\n?/g, '\n');
+    if (!normalized) return;
+    const currentText = this.callbacks.getText();
+    if (rawStart < 0 || rawEnd < rawStart || rawEnd > currentText.length) {
+      this.insertPlainText(text);
+      return;
+    }
+    const reduced = currentText.slice(0, rawStart) + currentText.slice(rawEnd);
+    const { newText, newOffset } = insertTextAtOffset(
+      reduced,
+      rawStart,
+      normalized,
+      this.callbacks.getConfig().autoIndent
+    );
+    this.callbacks.onTextEdited(newText, newOffset);
   }
 
   private commitInputText(inserted: string): void {

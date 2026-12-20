@@ -4,6 +4,7 @@
 
 import * as vscode from 'vscode';
 import { countManuscript, LineCounter } from '../core/counter';
+import type { StatsSnapshot } from '../core/theme';
 
 export class StatusBarCounterProvider implements vscode.Disposable {
   private readonly statusBarItem: vscode.StatusBarItem;
@@ -12,8 +13,11 @@ export class StatusBarCounterProvider implements vscode.Disposable {
   private selectionChars: number | null = null;
   private lastDims = { charsPerLine: 20, linesPerPage: 20 };
   private lastStats: ReturnType<typeof countManuscript> | undefined;
+  private docUri = '';
+  private currentPage = 0;
+  private totalPages = 0;
   /** 复用同一个计数器：停手后重算只重排改动的段落（140 万字 1243ms → 十毫秒级） */
-  private readonly counter = new LineCounter();
+  private counter = new LineCounter();
 
 
   constructor() {
@@ -21,16 +25,29 @@ export class StatusBarCounterProvider implements vscode.Disposable {
       vscode.StatusBarAlignment.Right,
       100
     );
-    this.statusBarItem.command = 'gaozhi.exportHtml';
+    this.statusBarItem.name = '稿纸字数统计';
+    this.statusBarItem.command = 'gaozhi.showWordStats';
     this.statusBarItem.tooltip =
-      '稿纸字数统计（点击可导出当前稿件的排版 HTML / PDF 打印文件）';
+      '稿纸字数统计（点击查看详细统计）';
   }
 
   public setFolderEnabled(enabled: boolean): void {
     this.isFolderEnabled = enabled;
     if (!enabled) {
+      this.clearDocumentState();
       this.statusBarItem.hide();
     }
+  }
+
+  /** 隐藏/切换文档时清空文档派生状态，避免延迟消息拿旧数据重新点亮状态栏 */
+  private clearDocumentState(): void {
+    this.docUri = '';
+    this.lastText = '';
+    this.lastStats = undefined;
+    this.selectionChars = null;
+    this.currentPage = 0;
+    this.totalPages = 0;
+    this.counter = new LineCounter();
   }
 
   public updateForDocument(
@@ -39,16 +56,24 @@ export class StatusBarCounterProvider implements vscode.Disposable {
     linesPerPage: number = 20
   ): void {
     if (!this.isFolderEnabled || !document) {
+      this.clearDocumentState();
       this.statusBarItem.hide();
       return;
     }
 
     const fileName = document.fileName.toLowerCase();
     if (!fileName.endsWith('.txt') && !fileName.endsWith('.md')) {
+      this.clearDocumentState();
       this.statusBarItem.hide();
       return;
     }
 
+    const uri = document.uri.toString();
+    if (uri !== this.docUri) {
+      this.docUri = uri;
+      this.currentPage = 0;
+      this.totalPages = 0;
+    }
     this.lastDims = { charsPerLine, linesPerPage };
     this.lastText = document.getText();
     this.lastStats = undefined; // 文本/版式变了，统计作废
@@ -56,8 +81,9 @@ export class StatusBarCounterProvider implements vscode.Disposable {
     this.render();
   }
 
-  /** 选中文字时显示「选中 N 字」，取消选中（传 null）恢复全文统计 */
-  public setSelectionChars(chars: number | null): void {
+  /** 选中文字时更新字数；带 docUri 时只接受当前状态栏所属稿件，防止延迟消息串稿 */
+  public setSelectionChars(chars: number | null, docUri?: string): void {
+    if (docUri !== undefined && docUri !== this.docUri) return;
     this.selectionChars = chars && chars > 0 ? chars : null;
     this.render();
   }
@@ -80,12 +106,71 @@ export class StatusBarCounterProvider implements vscode.Disposable {
         this.lastDims.linesPerPage,
         this.counter
       ));
-    const total = `${stats.effectiveChars.toLocaleString()} 字 | 400字×${stats.sheets400} 页 (实际 ${stats.layoutPages} 页/${stats.layoutLines} 行)`;
+    const pageText =
+      this.totalPages > 0 && this.currentPage > 0
+        ? `${this.currentPage}/${this.totalPages} 页`
+        : `${stats.layoutPages} 页`;
+    const count = stats.effectiveChars.toLocaleString();
+    const total = `${count} 字 · ${pageText}`;
+    const selected = this.selectionChars;
+    // 选中时沿用普通样式：选中字数/全文字数 · 当前页/总页数
     this.statusBarItem.text =
-      this.selectionChars === null
+      selected === null
         ? `$(book) ${total}`
-        : `$(book) 选中 ${this.selectionChars.toLocaleString()} 字 ／ 全文 ${stats.effectiveChars.toLocaleString()} 字`;
+        : `$(book) ${selected.toLocaleString()} 字/${count} 字 · ${pageText}`;
+    const currentLine =
+      this.totalPages > 0 && this.currentPage > 0
+        ? `当前页：${this.currentPage} / ${this.totalPages} 页\n`
+        : '';
+    this.statusBarItem.tooltip =
+      `${selected === null ? '' : `选中 ${selected.toLocaleString()} 字\n`}` +
+      `全文 ${count} 字\n` +
+      currentLine +
+      `实际排版：${stats.layoutPages} 页 / ${stats.layoutLines} 行\n` +
+      `400 字稿纸折算：${stats.sheets400} 页\n` +
+      '点击查看统计面板';
     this.statusBarItem.show();
+  }
+
+  /** 滚动/重排后由稿纸 webview 上报当前页（只在页码变化时调用） */
+  public setPageStatus(docUri: string, current: number, total: number): void {
+    if (docUri !== this.docUri) return;
+    if (this.currentPage === current && this.totalPages === total) return;
+    this.currentPage = current;
+    this.totalPages = total;
+    if (this.isFolderEnabled && this.lastText) this.render();
+  }
+
+  /** 点击状态栏时交给稿纸浮层显示的统计快照 */
+  public getSnapshot(): StatsSnapshot | undefined {
+    const stats = this.lastStats;
+    if (!stats) return undefined;
+    return {
+      effectiveChars: stats.effectiveChars,
+      sheets400: stats.sheets400,
+      layoutLines: stats.layoutLines,
+      selectionChars: this.selectionChars,
+    };
+  }
+
+  /** 没有稿纸浮层可用时的兜底：用下拉面板列出同样的统计信息 */
+  public showDetails(): void {
+    const stats = this.lastStats;
+    if (!stats) return;
+    const lines: string[] = [];
+    if (this.selectionChars !== null) {
+      lines.push(`选中 ${this.selectionChars.toLocaleString()} 字`);
+    }
+    lines.push(`全文 ${stats.effectiveChars.toLocaleString()} 字`);
+    if (this.totalPages > 0 && this.currentPage > 0) {
+      lines.push(`当前页：${this.currentPage} / ${this.totalPages} 页`);
+    }
+    lines.push(`实际排版：${stats.layoutPages} 页 / ${stats.layoutLines} 行`);
+    lines.push(`400 字稿纸折算：${stats.sheets400} 页`);
+    void vscode.window.showQuickPick(
+      lines.map((label) => ({ label })),
+      { title: '字数统计', placeHolder: '字数与页数统计（按 Esc 关闭）' }
+    );
   }
 
   public dispose(): void {

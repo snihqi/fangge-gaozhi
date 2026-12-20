@@ -25,6 +25,9 @@ import {
 import { GaozhiSheetRenderer } from './components/GaozhiPage';
 import { GridInputController } from './components/InputController';
 import { EditorToolbar } from './components/Toolbar';
+import { PaperMenu } from './components/PaperMenu';
+import { StatsPanel } from './components/StatsPanel';
+import { PomodoroNotice } from './components/PomodoroNotice';
 import { FindBar } from './components/FindBar';
 import { rangesOverlap, firstOverlappingIndex } from '../core/textRange';
 import { PageRect, pickViewAnchor, ViewAnchor } from '../core/viewAnchor';
@@ -100,32 +103,30 @@ class GaozhiWebviewApp {
   private cursorReportTimer: ReturnType<typeof setTimeout> | undefined;
 
   private readonly toolbar: EditorToolbar;
+  private readonly paperMenu: PaperMenu;
+  private readonly statsPanel: StatsPanel;
+  private readonly pomodoroNotice: PomodoroNotice;
   private readonly sheetRenderer: GaozhiSheetRenderer;
   private readonly inputController: GridInputController;
+  private toolbarHidden = false;
+  /** 上次向宿主上报的「禅模式布局」状态，避免尺寸没变时重复发消息 */
+  private reportedZenLayout: boolean | null = null;
+  private lastReportedPage = '';
+  private pageStatusScheduled = false;
+  private clipboardRequestId = 0;
+  private pendingCut:
+    | { id: number; start: number; end: number; expected: string; snapshot: string }
+    | undefined;
+  private pendingPaste:
+    | { id: number; start: number; end: number; snapshot: string }
+    | undefined;
 
   constructor(rootContainer: HTMLElement) {
     this.applyThemeVariables();
 
     this.toolbar = new EditorToolbar(rootContainer, {
-      onRequestEditorFocus: () => {
-        // 工具栏操作后把焦点还给稿纸；查找条开着时不要抢它的焦点
-        if (this.findBar?.isVisible) {
-          return;
-        }
-        this.inputController.focusAtCell(this.sheetRenderer.getActiveCellElement());
-      },
-      onConfigChange: (partial) => {
-        // 换方向/字号/缩放都会改纸张尺寸，必须按内容锚定再重排（见 applyGeometryChange）
-        this.applyGeometryChange(() => {
-          this.config = { ...this.config, ...partial };
-          this.applyThemeVariables();
-        });
-        this.vscode.postMessage({
-          type: 'UPDATE_CONFIG',
-          partialConfig: partial,
-        });
-      },
-      onNotify: (message) => this.vscode.postMessage({ type: 'NOTIFY', message }),
+      onRequestEditorFocus: () => this.requestEditorFocus(),
+      onConfigChange: (partial) => this.changeConfig(partial),
       onToggleQuotes: () => this.vscode.postMessage({ type: 'TOGGLE_QUOTES' }),
       onToggleBlankLines: () => this.vscode.postMessage({ type: 'TOGGLE_BLANK_LINES' }),
       onToggleIndent: () => this.vscode.postMessage({ type: 'TOGGLE_INDENT' }),
@@ -167,9 +168,11 @@ class GaozhiWebviewApp {
     // 窗口尺寸变化时：纸张居中位置会变，输入框要重新贴到当前格；「适应窗口」还要重算倍率
     this.fitResizeObserver = new ResizeObserver(() => {
       requestAnimationFrame(() => {
+        this.reportZenLayoutIfChanged();
         const activeCell = this.sheetRenderer.getActiveCellElement();
         if (activeCell) this.inputController.positionAtCell(activeCell);
         if ((this.config.zoom ?? 1) === 0) this.computeFitZoom();
+        this.schedulePageStatusUpdate();
       });
     });
     this.fitResizeObserver.observe(this.sheetRenderer.getViewportElement());
@@ -223,12 +226,62 @@ class GaozhiWebviewApp {
       },
     });
 
+    this.paperMenu = new PaperMenu(rootContainer, () => this.config, {
+      onConfigChange: (partial) => this.changeConfig(partial),
+      onRequestEditorFocus: () => this.requestEditorFocus(),
+      onToggleQuotes: () => this.vscode.postMessage({ type: 'TOGGLE_QUOTES' }),
+      onToggleBlankLines: () => this.vscode.postMessage({ type: 'TOGGLE_BLANK_LINES' }),
+      onToggleIndent: () => this.vscode.postMessage({ type: 'TOGGLE_INDENT' }),
+      onExitZen: () => this.vscode.postMessage({ type: 'EXIT_ZEN' }),
+      onEnterZen: () => this.vscode.postMessage({ type: 'ENTER_ZEN' }),
+      isToolbarHidden: () => this.toolbarHidden,
+      hasSelection: () => this.inputController.hasSelection(),
+      onUndo: () => this.historyAction('undo'),
+      onRedo: () => this.historyAction('redo'),
+      onCopy: () => this.copySelection(),
+      onCut: () => this.cutSelection(),
+      onPaste: () => this.pasteFromClipboard(),
+      onSelectAll: () => this.selectAllFromMenu(),
+      onFind: () => this.findBar.open(),
+    });
+
+    this.statsPanel = new StatsPanel(rootContainer);
+    this.pomodoroNotice = new PomodoroNotice(rootContainer, () => {
+      this.vscode.postMessage({ type: 'POMODORO_START_NEXT' });
+    });
+
+    // 右键纸面打开紧凑菜单（编辑操作 + 稿纸设置子菜单），顶栏是否收起都一样
+    this.sheetRenderer.getViewportElement().addEventListener('contextmenu', (event) => {
+      event.preventDefault();
+      this.statsPanel.close();
+      this.paperMenu.openAt(event.clientX, event.clientY);
+    });
+
     window.addEventListener('keydown', (event) => {
+      // 菜单管理器等已处理（关闭并 preventDefault）的按键不再连带关下一层
+      if (event.defaultPrevented) return;
+      // Esc 先关番茄钟提醒条 / 统计浮层
+      if (event.key === 'Escape' && this.pomodoroNotice.isOpen && !event.isComposing) {
+        event.preventDefault();
+        this.pomodoroNotice.close();
+        return;
+      }
+      if (event.key === 'Escape' && this.statsPanel.isOpen && !event.isComposing) {
+        event.preventDefault();
+        this.statsPanel.close();
+        return;
+      }
       // Esc 关查找条：原来这句写在「必须按着 Ctrl/Cmd」之后，焦点在稿纸上时单按 Esc 永远不生效。
       // 输入法组字时的 Esc 是取消组字，不能顺带把查找条关掉。
       if (event.key === 'Escape' && this.findBar.isVisible && !event.isComposing) {
         event.preventDefault();
         this.findBar.close();
+        return;
+      }
+      // 顶栏收起时 Esc 退出禅模式；右键菜单开着时菜单管理器已经 preventDefault，不抢它的 Esc
+      if (event.key === 'Escape' && this.toolbarHidden && !event.isComposing && !event.defaultPrevented) {
+        event.preventDefault();
+        this.vscode.postMessage({ type: 'EXIT_ZEN' });
         return;
       }
       const mod = event.metaKey || event.ctrlKey;
@@ -256,6 +309,7 @@ class GaozhiWebviewApp {
     this.sheetRenderer.getViewportElement().addEventListener(
       'scroll',
       () => {
+        this.schedulePageStatusUpdate();
         if (scrollFocusScheduled) return;
         scrollFocusScheduled = true;
         requestAnimationFrame(() => {
@@ -375,6 +429,7 @@ class GaozhiWebviewApp {
         this.fileName = msg.fileName;
         this.config = msg.config;
         this.selectionAnchorCoords = null;
+        this.setToolbarHidden(Boolean(msg.toolbarHidden));
         this.applyThemeVariables();
         this.toolbar.syncConfig(this.config);
         // 前回閉じた位置から書き始められるよう、保存されたカーソル位置を復元する
@@ -391,6 +446,7 @@ class GaozhiWebviewApp {
         break;
       }
       case 'DOCUMENT_CHANGED': {
+        this.statsPanel?.close();
         const outcome = this.sync.documentChanged(msg, this.text);
         if (outcome.kind === 'adopt') {
           if (outcome.conflict) {
@@ -428,6 +484,7 @@ class GaozhiWebviewApp {
         break;
       }
       case 'CONFIG_CHANGED': {
+        this.statsPanel?.close();
         // 换书写方向时纸张长宽互换：按「视口左上角那一格」还原，而不是保住 scrollTop 像素值
         this.applyGeometryChange(() => {
           this.config = msg.config;
@@ -441,7 +498,208 @@ class GaozhiWebviewApp {
         }
         break;
       }
+      case 'SET_TOOLBAR_HIDDEN': {
+        this.setToolbarHidden(msg.hidden);
+        break;
+      }
+      case 'FOCUS_EDITOR': {
+        // 点了状态栏的番茄钟后把输入焦点还给稿纸（不滚动，也不抢查找条的焦点）
+        this.requestEditorFocus();
+        break;
+      }
+      case 'INSERT_PLAIN_TEXT': {
+        const pending = this.pendingPaste;
+        if (msg.id !== undefined) {
+          if (!pending || pending.id !== msg.id) break;
+          this.pendingPaste = undefined;
+          if (this.text === pending.snapshot) {
+            this.inputController.insertPlainTextAt(msg.text, pending.start, pending.end);
+          } else {
+            this.inputController.insertPlainText(msg.text);
+          }
+        } else {
+          this.inputController.insertPlainText(msg.text);
+        }
+        this.requestEditorFocus();
+        break;
+      }
+      case 'CLIPBOARD_RESULT': {
+        const pending = this.pendingCut;
+        if (msg.action === 'cut' && pending && pending.id === msg.id) {
+          this.pendingCut = undefined;
+          if (
+            msg.ok &&
+            this.text === pending.snapshot &&
+            this.text.slice(pending.start, pending.end) === pending.expected
+          ) {
+            this.inputController.removeRange(pending.start, pending.end);
+          }
+        }
+        break;
+      }
+      case 'TOGGLE_STATS_PANEL': {
+        const page = this.computePageStatus();
+        this.statsPanel.toggle(msg.stats, page.current, page.total);
+        break;
+      }
+      case 'REQUEST_PAGE_STATUS': {
+        this.schedulePageStatusUpdate(true);
+        break;
+      }
+      case 'POMODORO_FINISHED': {
+        const isBreak = msg.next === 'break';
+        this.pomodoroNotice.show(
+          isBreak
+            ? `专注 ${msg.focusMinutes} 分钟结束，休息 ${msg.breakMinutes} 分钟吧`
+            : '休息结束，继续下一轮专注吧',
+          isBreak ? '开始休息' : '开始专注'
+        );
+        break;
+      }
+      case 'CLEAR_POMODORO_NOTICE': {
+        this.pomodoroNotice.close();
+        break;
+      }
     }
+  }
+
+  /** 当前视口中央落在哪一页：按页面高度与间距直接算，不依赖页面 DOM 是否已建好 */
+  private computePageStatus(): { current: number; total: number } {
+    const total = Math.max(1, this.layout.totalPages || 1);
+    const viewport = this.sheetRenderer.getViewportElement();
+    const styles = getComputedStyle(viewport);
+    const paddingTop = parseFloat(styles.paddingTop) || 0;
+    const gap = parseFloat(styles.rowGap || styles.gap) || 0;
+    const measured = parseFloat(
+      viewport.style.getPropertyValue('--gaozhi-measured-page-height') || '0'
+    );
+    if (!Number.isFinite(measured) || measured <= 0) {
+      return { current: 1, total };
+    }
+    const stride = measured + gap;
+    const center = viewport.scrollTop + viewport.clientHeight / 2 - paddingTop;
+    const current = Math.min(total, Math.max(1, Math.floor(center / stride) + 1));
+    return { current, total };
+  }
+
+  /** 合并到下一帧上报页码；只有页码真的变了才发消息 */
+  private schedulePageStatusUpdate(force = false): void {
+    if (force) this.lastReportedPage = '';
+    if (this.pageStatusScheduled) return;
+    this.pageStatusScheduled = true;
+    requestAnimationFrame(() => {
+      this.pageStatusScheduled = false;
+      const page = this.computePageStatus();
+      this.statsPanel?.setPage(page.current, page.total);
+      const key = `${page.current}/${page.total}`;
+      if (key === this.lastReportedPage) return;
+      this.lastReportedPage = key;
+      this.vscode.postMessage({ type: 'PAGE_STATUS', current: page.current, total: page.total });
+    });
+  }
+
+  private copySelection(): void {
+    this.inputController.copySelection((text) => {
+      this.vscode.postMessage({ type: 'COPY_TEXT', text });
+    });
+    this.requestEditorFocus();
+  }
+
+  private cutSelection(): void {
+    if (!this.inputController.hasSelection()) return;
+    const range = this.inputController.getSelectionContext();
+    const expected = this.text.slice(range.rawStart, range.rawEnd);
+    const id = ++this.clipboardRequestId;
+    this.pendingCut = {
+      id,
+      start: range.rawStart,
+      end: range.rawEnd,
+      expected,
+      snapshot: this.text,
+    };
+    this.vscode.postMessage({ type: 'COPY_TEXT', text: expected, requestId: id, action: 'cut' });
+    this.requestEditorFocus();
+  }
+
+  private pasteFromClipboard(): void {
+    const range = this.inputController.getSelectionContext();
+    const id = ++this.clipboardRequestId;
+    this.pendingPaste = {
+      id,
+      start: range.rawStart,
+      end: range.rawEnd,
+      snapshot: this.text,
+    };
+    this.vscode.postMessage({ type: 'REQUEST_PASTE', id });
+    this.requestEditorFocus();
+  }
+
+  private selectAllFromMenu(): void {
+    this.selectAllCells();
+    this.requestEditorFocus();
+  }
+
+  private historyAction(action: 'undo' | 'redo'): void {
+    this.vscode.postMessage({ type: 'HISTORY_ACTION', action });
+    this.requestEditorFocus();
+  }
+
+  /** 顶栏内的设置变更（方向 / 格线 / 字体 / 缩放）：锚定内容重排并通知宿主保存 */
+  private changeConfig(partial: Partial<GaozhiConfig>): void {
+    this.applyGeometryChange(() => {
+      this.config = { ...this.config, ...partial };
+      this.applyThemeVariables();
+    });
+    this.vscode.postMessage({
+      type: 'UPDATE_CONFIG',
+      partialConfig: partial,
+    });
+  }
+
+  /**
+   * 编辑器区域几乎占满整个窗口 = VS Code 禅模式布局（侧栏与活动栏都已隐藏）。
+   * 活动栏约 48px：普通模式只收起侧栏时仍有这段宽度，不能用过宽的阈值误判。
+   */
+  private isZenLayout(): boolean {
+    const outer = window.outerWidth;
+    const inner = window.innerWidth;
+    return outer > 0 && inner > 0 && outer - inner <= 28;
+  }
+
+  /** 从 VS Code 自带菜单 / 快捷键进禅模式时扩展收不到命令，用布局变化识别并通知宿主同步顶栏 */
+  private reportZenLayoutIfChanged(): void {
+    const zen = this.isZenLayout();
+    if (this.reportedZenLayout === zen) return;
+    this.reportedZenLayout = zen;
+    this.vscode.postMessage({ type: 'ZEN_LAYOUT_CHANGED', zen });
+  }
+
+  /** 把焦点还给稿纸；查找条开着时不要抢它的焦点 */
+  private requestEditorFocus(): void {
+    if (this.findBar?.isVisible) {
+      return;
+    }
+    this.inputController.focusAtCell(this.sheetRenderer.getActiveCellElement());
+  }
+
+  /** 禅模式收起 / 展开顶栏；顶栏高度变化会改变稿纸可用高度，要同步隐藏输入框位置与「适应窗口」 */
+  private setToolbarHidden(hidden: boolean): void {
+    if (this.toolbarHidden === hidden) {
+      return;
+    }
+    this.toolbarHidden = hidden;
+    this.toolbar.setHidden(hidden);
+    this.paperMenu?.close();
+    requestAnimationFrame(() => {
+      const activeCell = this.sheetRenderer.getActiveCellElement();
+      if (activeCell) {
+        this.inputController.positionAtCell(activeCell);
+      }
+      if ((this.config.zoom ?? 1) === 0) {
+        this.computeFitZoom();
+      }
+      this.schedulePageStatusUpdate();
+    });
   }
 
   /** 焦点是否在查找条内（此时任何"自动聚焦稿纸"都必须让路） */
@@ -459,6 +717,7 @@ class GaozhiWebviewApp {
     focusInput: boolean = true
   ): void {
     const started = performance.now();
+    this.statsPanel?.close();
     this.text = newText;
     this.cursorRawOffset = newCursorOffset;
     // 程序化改字（替换、整理等）必须折叠选区：否则锚点还停在点击处，
@@ -519,6 +778,7 @@ class GaozhiWebviewApp {
    * 导致点一下格子视图就被拽走。
    */
   private refreshCursorOnly(): void {
+    this.statsPanel?.close();
     this.sheetRenderer.updateCursor(this.cursorCoords, this.selectionAnchorCoords);
     this.reportSelectionStats();
     this.scheduleCursorReport();
@@ -555,6 +815,7 @@ class GaozhiWebviewApp {
     }
 
     this.scheduleCursorReport();
+    this.schedulePageStatusUpdate();
 
     if (focusInput) {
       this.revealCursorAndFocus();

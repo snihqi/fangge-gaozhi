@@ -13,6 +13,7 @@ import {
   GaozhiConfig,
   HostToWebviewMessage,
   sanitizeGaozhiConfig,
+  StatsSnapshot,
   WebviewToHostMessage,
 } from '../core/theme';
 import { EDITOR_VIEW_TYPE } from '../services/workspaceService';
@@ -91,13 +92,38 @@ async function applyTextTransform(document: vscode.TextDocument, nextText: strin
 export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
   public static readonly viewType = EDITOR_VIEW_TYPE;
   private activeDocument: vscode.TextDocument | undefined;
+  private activePanel: vscode.WebviewPanel | undefined;
   private readonly openDocuments = new Map<string, number>();
+  private readonly panels = new Set<vscode.WebviewPanel>();
+  /** 已经完成 HTML 初始化握手的稿纸；未就绪前投递的消息会丢 */
+  private readonly readyPanels = new WeakSet<vscode.WebviewPanel>();
+  /** 禅模式收起顶栏时记住状态：新打开的稿纸或重新加载 webview 也要保持收起 */
+  private toolbarHidden = false;
+  /** 到时提醒：稿纸不在活动标签时先存着，切回稿纸再显示（10 分钟内有效） */
+  private pendingPomodoroNotice:
+    | { next: 'focus' | 'break'; focusMinutes: number; breakMinutes: number; at: number }
+    | undefined;
+  /** 提醒清理代次：异步投递失败回来时若已被新操作清掉，就不再重新挂起 */
+  private pomodoroNoticeEpoch = 0;
+  private noticeDeliveryInFlight = false;
 
-  /** 选区字数变化时通知外部（用于状态栏显示「选中 N 字」） */
-  public onSelectionStats?: (chars: number | null) => void;
+  /** 选区字数变化时通知外部（用于状态栏显示「选中 N 字」）；带文档 URI 防串稿 */
+  public onSelectionStats?: (chars: number | null, docUri: string) => void;
 
   /** 活动稿纸标签变化时通知外部（切标签 / 切到别的编辑器）；参数是当前活动文档 */
   public onActiveDocumentChanged?: (document: vscode.TextDocument | undefined) => void;
+
+  /** webview 里按 Esc 要求退出禅模式并恢复顶栏 */
+  public onExitZen?: () => void;
+
+  /** 右键菜单「进入禅模式」 */
+  public onEnterZen?: () => void;
+
+  /** 当前页 / 总页数变化（来自正在显示的稿纸） */
+  public onPageStatus?: (docUri: string, current: number, total: number) => void;
+
+  /** 稿纸里的番茄钟提醒条点了「开始休息 / 开始专注」 */
+  public onPomodoroStartNext?: () => void;
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -112,6 +138,121 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
   /** 原稿用紙エディタで開かれている文書か */
   public isOpenInGaozhi(document: vscode.TextDocument): boolean {
     return this.openDocuments.has(document.uri.toString());
+  }
+
+  public isToolbarHidden(): boolean {
+    return this.toolbarHidden;
+  }
+
+  /** 禅模式切换时通知所有已打开的稿纸（包括后台保留的标签页） */
+  public setToolbarHidden(hidden: boolean): void {
+    this.toolbarHidden = hidden;
+    for (const panel of this.panels) {
+      void panel.webview.postMessage({ type: 'SET_TOOLBAR_HIDDEN', hidden });
+    }
+  }
+
+  /** 状态栏的番茄钟点击后，把输入焦点还给当前稿纸（不抢查找条） */
+  public focusActiveEditor(): void {
+    if (this.activePanel?.active) {
+      void this.activePanel.webview.postMessage({ type: 'FOCUS_EDITOR' });
+    }
+  }
+
+  /** 点击状态栏字数统计：让当前就绪的活动稿纸弹出统计浮层；投递失败返回 false 走兜底 */
+  public async showStatsPanel(stats: StatsSnapshot): Promise<boolean> {
+    const panel = this.activePanel;
+    if (!panel?.active || !this.readyPanels.has(panel)) return false;
+    try {
+      return await panel.webview.postMessage({ type: 'TOGGLE_STATS_PANEL', stats });
+    } catch {
+      return false;
+    }
+  }
+
+  /** 切换稿件 / 状态栏就绪后，请当前稿纸上报一次页码 */
+  public requestPageStatus(): void {
+    if (this.activePanel?.active) {
+      void this.activePanel.webview.postMessage({ type: 'REQUEST_PAGE_STATUS' });
+    }
+  }
+
+  /** 番茄钟一轮结束：在当前稿纸顶部弹出提醒条；未展示成功则挂起，切回稿纸再补发 */
+  public async notifyPomodoroFinished(
+    next: 'focus' | 'break',
+    focusMinutes: number,
+    breakMinutes: number
+  ): Promise<boolean> {
+    const notice = { next, focusMinutes, breakMinutes, at: Date.now() };
+    const epoch = this.pomodoroNoticeEpoch;
+    const panel = this.activePanel;
+    if (!panel?.active || !this.readyPanels.has(panel)) {
+      this.pendingPomodoroNotice = notice;
+      return false;
+    }
+    let delivered = false;
+    try {
+      delivered = await panel.webview.postMessage({
+        type: 'POMODORO_FINISHED',
+        next,
+        focusMinutes,
+        breakMinutes,
+      });
+    } catch {
+      delivered = false;
+    }
+    if (this.pomodoroNoticeEpoch !== epoch) return false;
+    if (delivered) {
+      this.pendingPomodoroNotice = undefined;
+      return true;
+    }
+    this.pendingPomodoroNotice = notice;
+    return false;
+  }
+
+  /** 用户重新操作番茄钟后：清掉挂起提醒，并向所有就绪稿纸广播关闭提醒条（状态栏兜底由调用方清理） */
+  public dismissPomodoroFeedback(): void {
+    this.pomodoroNoticeEpoch++;
+    this.pendingPomodoroNotice = undefined;
+    for (const panel of this.panels) {
+      if (!this.readyPanels.has(panel)) continue;
+      try {
+        void Promise.resolve(panel.webview.postMessage({ type: 'CLEAR_POMODORO_NOTICE' })).catch(
+          () => undefined
+        );
+      } catch {
+        // webview 已不可用时忽略，界面随之销毁
+      }
+    }
+  }
+
+  /** 切回稿纸 / 稿纸重新就绪时补发挂起的到时提醒；超过 10 分钟视为过期，投递成功才清 */
+  private async deliverPendingPomodoroNotice(panel: vscode.WebviewPanel): Promise<void> {
+    const notice = this.pendingPomodoroNotice;
+    if (!notice || !panel.active || !this.readyPanels.has(panel) || this.noticeDeliveryInFlight) {
+      return;
+    }
+    if (Date.now() - notice.at > 10 * 60_000) {
+      this.pendingPomodoroNotice = undefined;
+      return;
+    }
+    this.noticeDeliveryInFlight = true;
+    let delivered = false;
+    try {
+      delivered = await panel.webview.postMessage({
+        type: 'POMODORO_FINISHED',
+        next: notice.next,
+        focusMinutes: notice.focusMinutes,
+        breakMinutes: notice.breakMinutes,
+      });
+    } catch {
+      delivered = false;
+    } finally {
+      this.noticeDeliveryInFlight = false;
+    }
+    if (delivered && this.pendingPomodoroNotice === notice) {
+      this.pendingPomodoroNotice = undefined;
+    }
   }
 
   private readCursorOffset(document: vscode.TextDocument): number | undefined {
@@ -136,9 +277,13 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
     _token: vscode.CancellationToken
   ): Promise<void> {
     const docKey = document.uri.toString();
+    this.panels.add(webviewPanel);
     this.openDocuments.set(docKey, (this.openDocuments.get(docKey) ?? 0) + 1);
-    this.activeDocument = document;
-    this.onDocumentUpdated(document);
+    if (webviewPanel.active) {
+      this.activePanel = webviewPanel;
+      this.activeDocument = document;
+      this.onDocumentUpdated(document);
+    }
 
     webviewPanel.webview.options = {
       enableScripts: true,
@@ -164,6 +309,7 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
       async (msg: WebviewToHostMessage) => {
         switch (msg.type) {
           case 'READY': {
+            this.readyPanels.add(webviewPanel);
             postToWebview({
               type: 'INIT_DOCUMENT',
               text: toWebviewText(document),
@@ -171,7 +317,9 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
               version: document.version,
               fileName: path.basename(document.fileName),
               cursorOffset: this.readCursorOffset(document),
+              toolbarHidden: this.toolbarHidden,
             });
+            if (webviewPanel.active) void this.deliverPendingPomodoroNotice(webviewPanel);
             break;
           }
           case 'EDIT_TEXT': {
@@ -235,7 +383,9 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
             break;
           }
           case 'SELECTION_STATS': {
-            this.onSelectionStats?.(msg.chars);
+            if (webviewPanel.active) {
+              this.onSelectionStats?.(msg.chars, document.uri.toString());
+            }
             break;
           }
           case 'TOGGLE_QUOTES': {
@@ -277,8 +427,66 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
             );
             break;
           }
-          case 'NOTIFY': {
-            void vscode.window.showInformationMessage(msg.message);
+          case 'EXIT_ZEN': {
+            this.onExitZen?.();
+            break;
+          }
+          case 'ENTER_ZEN': {
+            this.onEnterZen?.();
+            break;
+          }
+          case 'ZEN_LAYOUT_CHANGED': {
+            // 后台标签页的 webview 可能被压成 0 宽而误报 false，只认当前活动稿纸
+            if (webviewPanel.active && this.toolbarHidden !== msg.zen) {
+              this.setToolbarHidden(msg.zen);
+            }
+            break;
+          }
+          case 'PAGE_STATUS': {
+            if (webviewPanel.active) {
+              this.onPageStatus?.(document.uri.toString(), msg.current, msg.total);
+            }
+            break;
+          }
+          case 'POMODORO_START_NEXT': {
+            if (webviewPanel.active) this.onPomodoroStartNext?.();
+            break;
+          }
+          case 'COPY_TEXT': {
+            let ok = true;
+            try {
+              await vscode.env.clipboard.writeText(msg.text);
+            } catch (err) {
+              ok = false;
+              void vscode.window.showErrorMessage(
+                `无法写入剪贴板：${err instanceof Error ? err.message : String(err)}`
+              );
+            }
+            if (msg.requestId !== undefined && msg.action === 'cut') {
+              postToWebview({
+                type: 'CLIPBOARD_RESULT',
+                id: msg.requestId,
+                ok,
+                action: 'cut',
+              });
+            }
+            break;
+          }
+          case 'REQUEST_PASTE': {
+            try {
+              const text = await vscode.env.clipboard.readText();
+              postToWebview({ type: 'INSERT_PLAIN_TEXT', text, id: msg.id });
+            } catch (err) {
+              void vscode.window.showErrorMessage(`无法读取剪贴板：${err instanceof Error ? err.message : String(err)}`);
+            }
+            break;
+          }
+          case 'HISTORY_ACTION': {
+            const action = msg.action === 'redo' ? 'redo' : 'undo';
+            void vscode.commands.executeCommand(action).then(
+              () => this.focusActiveEditor(),
+              () => undefined
+            );
             break;
           }
         }
@@ -290,7 +498,7 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
         if (e.document.uri.toString() !== document.uri.toString()) {
           return;
         }
-        this.onDocumentUpdated(document);
+        if (webviewPanel.active) this.onDocumentUpdated(document);
         if (e.contentChanges.length === 0) {
           return;
         }
@@ -314,22 +522,34 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
             type: 'CONFIG_CHANGED',
             config: readGaozhiConfigFromVscode(),
           });
-          this.onDocumentUpdated(document);
+          if (webviewPanel.active) this.onDocumentUpdated(document);
         }
       });
 
     const viewStateSubscription = webviewPanel.onDidChangeViewState(() => {
       if (webviewPanel.active) {
+        this.activePanel = webviewPanel;
         this.activeDocument = document;
         this.onDocumentUpdated(document);
         this.onActiveDocumentChanged?.(document);
-      } else if (this.activeDocument === document) {
-        this.activeDocument = undefined;
-        this.onActiveDocumentChanged?.(undefined);
+        void this.deliverPendingPomodoroNotice(webviewPanel);
+      } else {
+        if (this.activePanel === webviewPanel) {
+          this.activePanel = undefined;
+        }
+        if (this.activeDocument === document) {
+          this.activeDocument = undefined;
+          this.onActiveDocumentChanged?.(undefined);
+        }
       }
     });
 
     webviewPanel.onDidDispose(() => {
+      this.panels.delete(webviewPanel);
+      this.readyPanels.delete(webviewPanel);
+      if (this.activePanel === webviewPanel) {
+        this.activePanel = undefined;
+      }
       if (this.activeDocument === document) {
         this.activeDocument = undefined;
       }

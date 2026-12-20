@@ -49,6 +49,10 @@ body {
   overflow: visible;
 }
 
+.gaozhi-toolbar.is-hidden {
+  display: none;
+}
+
 .gaozhi-toolbar-left {
   display: flex;
   align-items: center;
@@ -65,15 +69,6 @@ body {
   gap: var(--gaozhi-spacing-xs);
   color: var(--gaozhi-text-muted);
   flex: 0 0 auto;
-}
-
-/* 右侧：当前时间 + 番茄钟 */
-.gaozhi-toolbar-right {
-  display: flex;
-  align-items: center;
-  gap: var(--gaozhi-spacing-md);
-  flex: 0 0 auto;
-  padding-right: var(--gaozhi-spacing-xs);
 }
 
 .gaozhi-menu {
@@ -136,35 +131,250 @@ body {
   opacity: 0.85;
 }
 
-.gaozhi-clock {
-  color: var(--gaozhi-text-muted);
-  font-weight: var(--gaozhi-font-weight-bold);
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0.02em;
-  user-select: none;
-}
-
-.gaozhi-pomodoro {
-  font-variant-numeric: tabular-nums;
-  min-width: 92px;
-  text-align: center;
-  white-space: nowrap;
-  user-select: none;
-}
-
-.gaozhi-pomodoro.is-running {
-  border-color: var(--gaozhi-grid-primary);
+/* 禅模式右键纸面的稿纸设置菜单 */
+.gaozhi-ctx-menu {
+  display: none;
+  position: fixed;
+  z-index: 70;
+  width: 204px;
+  padding: 4px;
+  background: var(--gaozhi-paper-bg);
   color: var(--gaozhi-text-main);
+  border: 1px solid var(--gaozhi-toolbar-border);
+  border-radius: var(--gaozhi-border-radius-md);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.24);
+  font-family: var(--gaozhi-ui-font-family);
+  font-size: 13px;
+}
+
+.gaozhi-ctx-menu.is-open {
+  display: block;
+}
+
+.gaozhi-ctx-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  padding: 5px 9px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--gaozhi-text-main);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.gaozhi-ctx-item:hover:not(:disabled),
+.gaozhi-ctx-item[aria-expanded="true"] {
+  background: var(--gaozhi-active-cell-bg);
+}
+
+.gaozhi-ctx-item:disabled {
+  color: var(--gaozhi-text-muted);
+  opacity: 0.55;
+  cursor: default;
+}
+
+.gaozhi-ctx-shortcut {
+  color: var(--gaozhi-text-muted);
+  font-size: 11px;
+  letter-spacing: 0.02em;
+}
+
+.gaozhi-ctx-arrow {
+  color: var(--gaozhi-text-muted);
+  font-size: 11px;
+}
+
+.gaozhi-ctx-sep {
+  height: 1px;
+  margin: 4px 4px;
+  background: var(--gaozhi-toolbar-border);
+}
+
+.gaozhi-ctx-submenu {
+  padding: 4px;
+  max-width: calc(100vw - 12px);
+  max-height: calc(100vh - 12px);
+  overflow-y: auto;
+}
+
+.gaozhi-ctx-settings {
+  width: 220px;
+}
+
+.gaozhi-ctx-choices {
+  width: 164px;
+}
+
+.gaozhi-ctx-category {
+  justify-content: flex-start;
+  gap: 6px;
+}
+
+.gaozhi-ctx-category .gaozhi-ctx-label {
+  flex: 1 1 auto;
+}
+
+.gaozhi-ctx-value {
+  margin-left: auto;
+  color: var(--gaozhi-text-muted);
+  font-size: 12px;
+}
+
+.gaozhi-ctx-item.is-active,
+.gaozhi-ctx-item[aria-expanded="true"] {
+  background: var(--gaozhi-active-cell-bg);
+}
+
+.gaozhi-ctx-choice {
+  justify-content: flex-start;
+  gap: 6px;
+}
+
+.gaozhi-ctx-choice[aria-checked="true"] {
   font-weight: var(--gaozhi-font-weight-bold);
 }
 
-.gaozhi-pomodoro.is-break {
-  color: var(--gaozhi-text-muted);
+.gaozhi-ctx-check {
+  flex: 0 0 14px;
+  color: var(--gaozhi-accent-color);
+  font-size: 12px;
+  text-align: center;
 }
 
-.gaozhi-pomodoro.is-break.is-running {
-  border-color: var(--gaozhi-grid-primary);
+/* 字数统计浮层（点击底部状态栏弹出，风格同顶栏下拉） */
+.gaozhi-stats-panel {
+  display: none;
+  position: fixed;
+  right: 16px;
+  bottom: 14px;
+  z-index: 70;
+  width: 236px;
+  padding: 10px 12px 8px;
+  background: var(--gaozhi-paper-bg);
+  color: var(--gaozhi-text-main);
+  border: 1px solid var(--gaozhi-toolbar-border);
+  border-radius: var(--gaozhi-border-radius-md);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.24);
+  font-family: var(--gaozhi-ui-font-family);
+  font-size: 13px;
+}
+
+.gaozhi-stats-panel.is-open {
+  display: block;
+}
+
+.gaozhi-stats-title {
+  margin-bottom: 4px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--gaozhi-toolbar-border);
   color: var(--gaozhi-text-muted);
+  font-size: 12px;
+  letter-spacing: 0.05em;
+  user-select: none;
+}
+
+.gaozhi-stats-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 4px 0;
+}
+
+.gaozhi-stats-row[hidden] {
+  display: none;
+}
+
+.gaozhi-stats-label {
+  color: var(--gaozhi-text-muted);
+  font-size: 12px;
+  user-select: none;
+}
+
+.gaozhi-stats-value {
+  color: var(--gaozhi-text-main);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* 番茄钟到时提醒条（稿纸顶部，禅模式也可用） */
+.gaozhi-pomodoro-notice {
+  display: none;
+  position: fixed;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 65;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 24px);
+  padding: 7px 9px 7px 13px;
+  background: var(--gaozhi-paper-bg);
+  color: var(--gaozhi-text-main);
+  border: 1px solid var(--gaozhi-toolbar-border);
+  border-radius: var(--gaozhi-border-radius-md);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  font-family: var(--gaozhi-ui-font-family);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.gaozhi-pomodoro-notice.is-open {
+  display: flex;
+}
+
+.gaozhi-pomodoro-notice-text {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gaozhi-pomodoro-notice-action {
+  flex: 0 0 auto;
+  padding: 3px 9px;
+  border: 1px solid var(--gaozhi-accent-color);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--gaozhi-text-main);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.gaozhi-pomodoro-notice-action:hover {
+  background: var(--gaozhi-active-cell-bg);
+}
+
+.gaozhi-pomodoro-notice-close {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--gaozhi-text-muted);
+  font: inherit;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.gaozhi-pomodoro-notice-close:hover {
+  background: var(--gaozhi-active-cell-bg);
+  color: var(--gaozhi-text-main);
 }
 
 .gaozhi-btn {
@@ -178,7 +388,6 @@ body {
   cursor: pointer;
 }
 
-.gaozhi-btn:hover,
 .gaozhi-btn:hover {
   border-color: var(--gaozhi-grid-primary);
 }

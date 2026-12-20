@@ -39,22 +39,34 @@ function ensureGlobalListeners(): void {
     true
   );
 
-  const closeAll = () => {
-    for (const menu of [...menus]) {
-      menu.close();
-    }
-  };
-  window.addEventListener('blur', closeAll);
+  window.addEventListener('blur', () => {
+    closeAllMenus();
+  });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
-      closeAll();
+      closeAllMenus();
     }
   });
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
-      closeAll();
+      // 有菜单开着时 Esc 只负责关菜单：阻止默认，页面的「按 Esc 退出禅模式」据此让路
+      if (closeAllMenus()) {
+        event.preventDefault();
+      }
     }
   });
+}
+
+/** 关掉所有已展开的菜单；返回是否真的关掉了至少一个（给 Esc 判断用） */
+export function closeAllMenus(): boolean {
+  let closed = false;
+  for (const menu of [...menus]) {
+    if (menu.el.classList.contains('is-open')) {
+      closed = true;
+    }
+    menu.close();
+  }
+  return closed;
 }
 
 export function registerMenu(el: HTMLElement, close: () => void): void {

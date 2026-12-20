@@ -123,11 +123,9 @@ export interface ColorPaletteTokens {
 }
 
 export interface TypographyTokens {
-  fontFamily: string;
   uiFontFamily: string;
   cellFontSize: string;
   toolbarFontSize: string;
-  fontWeightNormal: string;
   fontWeightBold: string;
 }
 
@@ -235,13 +233,9 @@ export const GRID_COLOR_NAMES: Record<GridColorTheme, string> = {
 };
 
 export const TYPOGRAPHY_TOKENS: TypographyTokens = {
-  // 正文：优先使用扩展内置的霞鹜文楷等宽 GB（@font-face 注入），未命中时回退本机同款字体与中文楷体・宋体
-  // 与正文字体栈共用一份定义，避免两处各写一套以后逐渐走样
-  fontFamily: BODY_FONT_STACKS.wenkai,
-  uiFontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", sans-serif',
+  uiFontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", sans-serif',
   cellFontSize: '18px',
   toolbarFontSize: '12px',
-  fontWeightNormal: '400',
   fontWeightBold: '600',
 };
 
@@ -302,7 +296,6 @@ export function buildCssVariables(config: GaozhiConfig): string {
     `--gaozhi-ui-font-family: ${TYPOGRAPHY_TOKENS.uiFontFamily};`,
     `--gaozhi-cell-font-size: ${px(TYPOGRAPHY_TOKENS.cellFontSize)};`,
     `--gaozhi-toolbar-font-size: ${TYPOGRAPHY_TOKENS.toolbarFontSize};`,
-    `--gaozhi-font-weight-normal: ${TYPOGRAPHY_TOKENS.fontWeightNormal};`,
     `--gaozhi-font-weight-bold: ${TYPOGRAPHY_TOKENS.fontWeightBold};`,
     `--gaozhi-cell-size: ${px(SPACING_AND_GRID_TOKENS.cellSize)};`,
     `--gaozhi-ruby-gap: ${px(SPACING_AND_GRID_TOKENS.rubyGap)};`,
@@ -325,6 +318,13 @@ export function buildCssVariables(config: GaozhiConfig): string {
 /**
  * Host ⇔ Webview メッセージングプロトコル
  */
+export interface StatsSnapshot {
+  effectiveChars: number;
+  sheets400: number;
+  layoutLines: number;
+  selectionChars: number | null;
+}
+
 export type HostToWebviewMessage =
   | {
       type: 'INIT_DOCUMENT';
@@ -334,6 +334,8 @@ export type HostToWebviewMessage =
       fileName: string;
       /** 前回閉じた時のカーソル位置（LF 基準の文字オフセット） */
       cursorOffset?: number;
+      /** 禅模式（或手动收起顶栏）时为 true */
+      toolbarHidden?: boolean;
     }
   | {
       type: 'DOCUMENT_CHANGED';
@@ -348,7 +350,17 @@ export type HostToWebviewMessage =
   | {
       type: 'CONFIG_CHANGED';
       config: GaozhiConfig;
-    };
+    }
+  | { type: 'SET_TOOLBAR_HIDDEN'; hidden: boolean }
+  | { type: 'FOCUS_EDITOR' }
+  | { type: 'TOGGLE_STATS_PANEL'; stats: StatsSnapshot }
+  | { type: 'REQUEST_PAGE_STATUS' }
+  | { type: 'POMODORO_FINISHED'; next: 'focus' | 'break'; focusMinutes: number; breakMinutes: number }
+  | { type: 'CLEAR_POMODORO_NOTICE' }
+  /** 宿主读到剪贴板后回传给 webview；id 对应请求的原光标/选区位置 */
+  | { type: 'INSERT_PLAIN_TEXT'; text: string; id?: number }
+  /** 菜单剪切：宿主确认写入剪贴板成功后才允许删除选区 */
+  | { type: 'CLIPBOARD_RESULT'; id: number; ok: boolean; action: 'copy' | 'cut' };
 
 export type WebviewToHostMessage =
   | { type: 'READY' }
@@ -368,10 +380,17 @@ export type WebviewToHostMessage =
     }
   | { type: 'CURSOR_CHANGED'; offset: number }
   | { type: 'SELECTION_STATS'; chars: number | null }
-  | { type: 'NOTIFY'; message: string }
   | { type: 'TOGGLE_QUOTES' }
   | { type: 'TOGGLE_BLANK_LINES' }
-  | { type: 'TOGGLE_INDENT' };
+  | { type: 'TOGGLE_INDENT' }
+  | { type: 'EXIT_ZEN' }
+  | { type: 'ENTER_ZEN' }
+  | { type: 'ZEN_LAYOUT_CHANGED'; zen: boolean }
+  | { type: 'COPY_TEXT'; text: string; requestId?: number; action?: 'copy' | 'cut' }
+  | { type: 'REQUEST_PASTE'; id?: number }
+  | { type: 'HISTORY_ACTION'; action: 'undo' | 'redo' }
+  | { type: 'PAGE_STATUS'; current: number; total: number }
+  | { type: 'POMODORO_START_NEXT' };
 
 /**
  * 比較画面（原稿用紙2枚の並列表示） Host ⇔ Webview メッセージングプロトコル

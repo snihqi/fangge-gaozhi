@@ -2,7 +2,7 @@
   "name": "fangge-gaozhi",
   "displayName": "方格稿纸",
   "description": "在方格稿纸（400 字/页，20×20）上直接写作的 VS Code 扩展。竖排/横排、中文标点禁则（避头尾）、首行缩进两格、字数与页数统计、原稿树管理、排版 HTML 导出。",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "publisher": "yxl",
   "license": "MIT",
   "engines": {
@@ -60,6 +60,11 @@
       {
         "command": "gaozhi.openAsGaozhi",
         "title": "用稿纸编辑器打开",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.showWordStats",
+        "title": "查看字数与页数统计",
         "category": "方格稿纸 Gaozhi"
       },
       {
@@ -155,6 +160,21 @@
       {
         "command": "gaozhi.toggleIndent",
         "title": "首行缩进（添加 / 清除）",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.pomodoroMenu",
+        "title": "番茄钟：菜单（开始 / 暂停、重置、时长设置）",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.togglePomodoro",
+        "title": "番茄钟：开始 / 暂停",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.resetPomodoro",
+        "title": "番茄钟：重置",
         "category": "方格稿纸 Gaozhi"
       },
       {
@@ -438,7 +458,7 @@
         "gaozhi.exportEmbedFont": {
           "type": "boolean",
           "default": true,
-          "description": "导出 HTML 时内嵌霞鹜文楷（约 +10MB）。关闭后文件更小，但读者机器没装该字体时会退回宋体"
+          "description": "导出 HTML 时内嵌当前正文字体（霞鹜文楷或远星夜行，约 +10–15MB）。关闭后文件更小，但读者机器没装该字体时会退回宋体"
         }
       }
     },
@@ -461,6 +481,14 @@
         "mac": "cmd+alt+z",
         "win": "ctrl+alt+z",
         "linux": "ctrl+alt+z"
+      },
+      {
+        "command": "gaozhi.toggleZen",
+        "key": "cmd+k z",
+        "mac": "cmd+k z",
+        "win": "ctrl+k z",
+        "linux": "ctrl+k z",
+        "when": "activeCustomEditorId == 'gaozhi.editor'"
       }
     ]
   },
