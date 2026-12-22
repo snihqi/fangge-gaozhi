@@ -353,6 +353,7 @@ export type HostToWebviewMessage =
     }
   | { type: 'SET_TOOLBAR_HIDDEN'; hidden: boolean }
   | { type: 'FOCUS_EDITOR' }
+  | { type: 'OPEN_FIND' }
   | { type: 'TOGGLE_STATS_PANEL'; stats: StatsSnapshot }
   | { type: 'REQUEST_PAGE_STATUS' }
   | { type: 'POMODORO_FINISHED'; next: 'focus' | 'break'; focusMinutes: number; breakMinutes: number }

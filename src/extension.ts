@@ -1467,6 +1467,9 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!snapshot) return;
       if (!(await editorProvider.showStatsPanel(snapshot))) statusBar.showDetails();
     }),
+    vscode.commands.registerCommand('gaozhi.find', () => {
+      editorProvider.openFindInActivePanel();
+    }),
     vscode.commands.registerCommand('gaozhi.exportHtml', async () => {
       const doc =
         editorProvider.getActiveDocument() ??

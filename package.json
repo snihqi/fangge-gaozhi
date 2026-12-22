@@ -2,7 +2,7 @@
   "name": "fangge-gaozhi",
   "displayName": "方格稿纸",
   "description": "在方格稿纸（400 字/页，20×20）上直接写作的 VS Code 扩展。竖排/横排、中文标点禁则（避头尾）、首行缩进两格、字数与页数统计、原稿树管理、排版 HTML 导出。",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "publisher": "yxl",
   "license": "MIT",
   "engines": {
@@ -65,6 +65,11 @@
       {
         "command": "gaozhi.showWordStats",
         "title": "查看字数与页数统计",
+        "category": "方格稿纸 Gaozhi"
+      },
+      {
+        "command": "gaozhi.find",
+        "title": "查找 / 替换…",
         "category": "方格稿纸 Gaozhi"
       },
       {
@@ -464,16 +469,12 @@
     },
     "keybindings": [
       {
-        "command": "gaozhi.toggleQuotes",
-        "title": "引号互转（西式 ⇄ 直角）"
-      },
-      {
-        "command": "gaozhi.toggleBlankLines",
-        "title": "段间空行（添加 / 清除）"
-      },
-      {
-        "command": "gaozhi.toggleIndent",
-        "title": "首行缩进（添加 / 清除）"
+        "command": "gaozhi.find",
+        "key": "cmd+f",
+        "mac": "cmd+f",
+        "win": "ctrl+f",
+        "linux": "ctrl+f",
+        "when": "activeCustomEditorId == 'gaozhi.editor'"
       },
       {
         "command": "gaozhi.toggleZen",

@@ -507,6 +507,12 @@ class GaozhiWebviewApp {
         this.requestEditorFocus();
         break;
       }
+      case 'OPEN_FIND': {
+        this.statsPanel.close();
+        this.paperMenu.close();
+        this.findBar.open();
+        break;
+      }
       case 'INSERT_PLAIN_TEXT': {
         const pending = this.pendingPaste;
         if (msg.id !== undefined) {

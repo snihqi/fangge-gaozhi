@@ -159,6 +159,14 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
     }
   }
 
+  /** Cmd/Ctrl+F 被 VS Code 自带命令截获时，由宿主命令通知当前稿纸打开查找条 */
+  public openFindInActivePanel(): boolean {
+    const panel = this.activePanel;
+    if (!panel?.active || !this.readyPanels.has(panel)) return false;
+    void panel.webview.postMessage({ type: 'OPEN_FIND' });
+    return true;
+  }
+
   /** 点击状态栏字数统计：让当前就绪的活动稿纸弹出统计浮层；投递失败返回 false 走兜底 */
   public async showStatsPanel(stats: StatsSnapshot): Promise<boolean> {
     const panel = this.activePanel;
