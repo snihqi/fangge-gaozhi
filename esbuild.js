@@ -11,9 +11,11 @@ function copyCss() {
   if (!fs.existsSync(distDir)) {
     fs.mkdirSync(distDir, { recursive: true });
   }
-  const srcCss = path.join(__dirname, 'src', 'webview', 'styles', 'globalTheme.css');
-  if (fs.existsSync(srcCss)) {
-    fs.copyFileSync(srcCss, path.join(distDir, 'globalTheme.css'));
+  for (const name of ['globalTheme.css', 'manuscriptSidebar.css']) {
+    const srcCss = path.join(__dirname, 'src', 'webview', 'styles', name);
+    if (fs.existsSync(srcCss)) {
+      fs.copyFileSync(srcCss, path.join(distDir, name));
+    }
   }
 }
 
@@ -59,19 +61,34 @@ async function main() {
     logLevel: 'info',
   });
 
+  const sidebarCtx = await esbuild.context({
+    entryPoints: ['src/webview/manuscriptSidebar.ts'],
+    bundle: true,
+    format: 'iife',
+    minify: production,
+    sourcemap: !production,
+    sourcesContent: false,
+    platform: 'browser',
+    outfile: 'dist/manuscriptSidebar.js',
+    logLevel: 'info',
+  });
+
   copyCss();
 
   if (watch) {
     await extCtx.watch();
     await webviewCtx.watch();
     await compareCtx.watch();
+    await sidebarCtx.watch();
   } else {
     await extCtx.rebuild();
     await webviewCtx.rebuild();
     await compareCtx.rebuild();
+    await sidebarCtx.rebuild();
     await extCtx.dispose();
     await webviewCtx.dispose();
     await compareCtx.dispose();
+    await sidebarCtx.dispose();
   }
 }
 

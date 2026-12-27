@@ -365,6 +365,7 @@ export type HostToWebviewMessage =
 
 export type WebviewToHostMessage =
   | { type: 'READY' }
+  | { type: 'EDITOR_FOCUSED' }
   | {
       /** 相对「宿主在 version 时的文本」的一次替换，LF 坐标（见 core/editSync.ts） */
       type: 'EDIT_TEXT';

@@ -13,10 +13,8 @@ import {
   GaozhiEditorProvider,
   readGaozhiConfigFromVscode,
 } from './providers/gaozhiEditorProvider';
-import {
-  ManuscriptTreeItem,
-  ManuscriptTreeProvider,
-} from './providers/manuscriptTreeProvider';
+import { ManuscriptSidebarProvider } from './providers/manuscriptSidebarProvider';
+import type { ManuscriptTarget } from './core/sidebarTypes';
 import { StatusBarCounterProvider } from './providers/statusBarProvider';
 import { WritingClockProvider } from './providers/writingClockProvider';
 import { pickStatusUri } from './providers/statusTarget';
@@ -26,16 +24,20 @@ import { generateManuscriptHtml } from './services/exportService';
 import { toggleQuoteStyle } from './core/quoteMapping';
 import { toggleBlankLines, toggleParagraphIndent } from './core/textTools';
 import { computeMinimalEdit } from './core/textDiff';
+import { filesInTreeOrder } from './core/manuscriptOrder';
 import {
   disableGaozhiInFolder,
   EDITOR_VIEW_TYPE,
+  GAOZHI_PROJECT_FILE,
   enableGaozhiInFolder,
   syncGaozhiAssociations,
   getOrderedManuscriptFiles,
   GaozhiProjectManifest,
   isFolderGaozhiEnabled,
   isIgnoredFolderName,
+  isManuscriptTreePath,
   listManuscriptFolders,
+  readManuscriptTree,
   readProjectManifest,
   writeProjectManifest,
 } from './services/workspaceService';
@@ -139,7 +141,6 @@ export function activate(context: vscode.ExtensionContext): void {
   const statusBar = new StatusBarCounterProvider();
   const writingClock = new WritingClockProvider(readGaozhiConfigFromVscode());
   let pomodoroStatusMessage: vscode.Disposable | undefined;
-  let manuscriptTreeView: vscode.TreeView<ManuscriptTreeItem> | undefined;
   const backupStore = new BackupStore(path.join(context.globalStorageUri.fsPath, 'backups'));
 
   /** 旧键下有自动备份就迁到新键；返回 false 表示目标已有备份（或读写失败），旧备份未迁移 */
@@ -190,7 +191,7 @@ export function activate(context: vscode.ExtensionContext): void {
     walk('');
   };
 
-  const treeProvider = new ManuscriptTreeProvider(
+  const manuscriptSidebar = new ManuscriptSidebarProvider(
     getPrimaryWorkspaceRoot,
     context.extensionUri,
     (moves) => {
@@ -229,7 +230,7 @@ export function activate(context: vscode.ExtensionContext): void {
     statusBar.setFolderEnabled(folderEnabled);
     writingClock.setFolderEnabled(folderEnabled);
     writingClock.setPaperActive(activeTabIsGaozhi());
-    treeProvider.refresh();
+    manuscriptSidebar.requestRefresh();
   };
 
   /** 清单写入失败时给出明确提示，返回是否成功（调用方仍应刷新树 / 继续后续步骤） */
@@ -285,7 +286,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const root = getPrimaryWorkspaceRoot();
     if (!root) return;
     const uri = doc.uri.toString();
-    if (backupAdoptChecked.has(uri)) return;
+    if (backupAdoptChecked.has(uri) || !shouldBackup(doc) || !readBackupSettings().enabled) return;
     backupAdoptChecked.add(uri);
     try {
       backupStore.adoptOrphans(uri, path.basename(doc.fileName), doc.getText(), root);
@@ -295,8 +296,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
-  const handleDocumentUpdated = (doc: vscode.TextDocument | undefined) => {
-    ensureBackupFollowed(doc);
+  const handleDocumentUpdated = () => {
     const paperActive = activeTabIsGaozhi();
     writingClock.setPaperActive(paperActive);
     if (paperActive && pomodoroStatusMessage) {
@@ -309,6 +309,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const cfg = readGaozhiConfigFromVscode();
       // 到点再按当前活动标签取文档，后台稿纸的改动/配置事件不能改写状态栏归属
       const current = resolveStatusDocument();
+      ensureBackupFollowed(current);
       statusBar.updateForDocument(current, cfg.charsPerLine, cfg.linesPerPage);
       editorProvider.requestPageStatus();
     }, STATUS_UPDATE_DELAY_MS);
@@ -327,25 +328,25 @@ export function activate(context: vscode.ExtensionContext): void {
     return Boolean(folderEnabled && root && isInsideFolder(doc.fileName, root));
   };
 
-  /**
-   * 这个文件会不会出现在原稿树里（决定保存后要不要刷新树）。
-   * 判据与 manuscriptTreeProvider.getChildren 的收录规则对齐：
-   * 已启用文件夹内的 .txt，以及（开了 includeMarkdown 时的）.md。
-   */
-  const isManuscriptInTree = (doc: vscode.TextDocument): boolean => {
-    if (doc.uri.scheme !== 'file' || !isManuscriptFileName(doc.fileName)) return false;
-    if (path.extname(doc.fileName).toLowerCase() === '.md' && !includeMarkdownFiles()) return false;
+  const refreshForManuscript = (uri: vscode.Uri, structureChanged = false): void => {
+    if (!folderEnabled || uri.scheme !== 'file') return;
     const root = getPrimaryWorkspaceRoot();
-    return Boolean(root && isInsideFolder(doc.fileName, root));
+    if (!root || !isInsideFolder(uri.fsPath, root)) return;
+    const relativePath = path.relative(root, uri.fsPath);
+    if (!isManuscriptTreePath(relativePath, includeMarkdownFiles())) return;
+    if (structureChanged) manuscriptSidebar.requestRefresh();
+    else manuscriptSidebar.requestFileRefresh(relativePath.split(path.sep).join('/'));
+  };
+
+  const cancelScheduledBackup = (key: string): void => {
+    const timer = backupTimers.get(key);
+    if (timer) clearTimeout(timer);
+    backupTimers.delete(key);
   };
 
   const backupNow = (doc: vscode.TextDocument, forceNewSnapshot = false) => {
     const key = doc.uri.toString();
-    const timer = backupTimers.get(key);
-    if (timer) {
-      clearTimeout(timer);
-      backupTimers.delete(key);
-    }
+    cancelScheduledBackup(key);
     const settings = readBackupSettings();
     if (!settings.enabled) return;
     const text = doc.getText();
@@ -356,6 +357,7 @@ export function activate(context: vscode.ExtensionContext): void {
     try {
       backupStore.write(key, path.basename(doc.fileName), text, { ...settings, forceNewSnapshot });
     } catch (err) {
+      if (forceNewSnapshot) throw err;
       console.error('[方格稿纸] backup failed:', err);
     }
   };
@@ -369,10 +371,10 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   const flushAllBackups = () => {
-    for (const key of [...backupTimers.keys()]) {
-      const doc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === key);
-      if (doc) backupNow(doc);
+    for (const doc of vscode.workspace.textDocuments) {
+      if (backupTimers.has(doc.uri.toString())) backupNow(doc);
     }
+    for (const key of backupTimers.keys()) cancelScheduledBackup(key);
   };
 
   // 差分表示用の読み取り専用文書（gaozhi-backup: スキーム）。
@@ -384,13 +386,17 @@ export function activate(context: vscode.ExtensionContext): void {
   const currentTexts = new Map<string, string>();
   let currentSeq = 0;
 
+  const readBackupContent = (uri: vscode.Uri): string => {
+    const [dir, name] = uri.path.replace(/^\//, '').split('/');
+    if (dir === 'current') {
+      const text = currentTexts.get(name);
+      if (text !== undefined) return text;
+      throw new Error('差异视图中的原稿内容已关闭。');
+    }
+    return backupStore.readSnapshotVersion(dir, name);
+  };
   const backupContentProvider: vscode.TextDocumentContentProvider = {
-    provideTextDocumentContent(uri) {
-      const [dir, name] = uri.path.replace(/^\//, '').split('/');
-      if (dir === 'current') return currentTexts.get(name) ?? '';
-      const snapshot = backupStore.listSnapshotsByKey(dir).find((s) => path.basename(s.filePath) === `${name}.txt`);
-      return snapshot ? backupStore.readSnapshot(snapshot) : '';
-    },
+    provideTextDocumentContent: readBackupContent,
   };
 
   const diffQuery = (target: string, displayName: string) => new URLSearchParams({ target, name: displayName }).toString();
@@ -424,7 +430,13 @@ export function activate(context: vscode.ExtensionContext): void {
   const diffInfoFrom = (snapshot: vscode.Uri): BackupDiffInfo | undefined => {
     const params = new URLSearchParams(snapshot.query);
     const target = params.get('target');
-    return target ? { snapshot, target: vscode.Uri.parse(target), displayName: params.get('name') || path.basename(vscode.Uri.parse(target).path) } : undefined;
+    if (!target || snapshot.path.split('/')[1] !== BackupStore.keyFor(target)) return undefined;
+    try {
+      const uri = vscode.Uri.parse(target, true);
+      return { snapshot, target: uri, displayName: params.get('name') || path.basename(uri.path) };
+    } catch {
+      return undefined;
+    }
   };
 
   /** アクティブなタブがバックアップとの差分なら、そのバックアップと復元先を返す */
@@ -447,8 +459,10 @@ export function activate(context: vscode.ExtensionContext): void {
     );
     if (choice !== '替换') return;
     try {
-      const text = await backupContentProvider.provideTextDocumentContent(diff.snapshot, new vscode.CancellationTokenSource().token);
-      await restoreSnapshotText(diff.target, text ?? '', diff.displayName);
+      const left = vscode.workspace.textDocuments.find((doc) => doc.uri.toString() === diff.snapshot.toString());
+      if (!left) throw new Error('备份差异视图已关闭，请重新打开后再恢复。');
+      const text = left.getText();
+      await restoreSnapshotText(diff.target, text, diff.displayName);
     } catch (err) {
       void vscode.window.showErrorMessage(`无法恢复备份：${errorMessage(err)}`);
     }
@@ -500,9 +514,10 @@ export function activate(context: vscode.ExtensionContext): void {
       },
     };
     panel.webview.onDidReceiveMessage(async (msg: CompareWebviewToHostMessage) => {
+      if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'COMPARE_READY') {
         void panel.webview.postMessage(message);
-      } else if (msg.type === 'ADOPT') {
+      } else if (msg.type === 'ADOPT' && (msg.side === 'left' || msg.side === 'right')) {
         if (msg.side === 'right') {
           panel.dispose();
           void vscode.window.showInformationMessage(`「${info.displayName}」保持当前内容，未作修改。`);
@@ -543,26 +558,29 @@ export function activate(context: vscode.ExtensionContext): void {
   /** 让原稿树的选中项跟着当前活动稿件走（像 VS Code 资源管理器「自动定位当前文件」；不抢输入焦点） */
   let treeSelectionTimer: ReturnType<typeof setTimeout> | undefined;
   const syncTreeSelection = (): void => {
-    if (!manuscriptTreeView || !manuscriptTreeView.visible) return;
+    if (!manuscriptSidebar.isVisible()) return;
     const doc = resolveActiveTreeDoc();
     const root = getPrimaryWorkspaceRoot();
     if (!doc || doc.uri.scheme !== 'file' || !root) return;
     const rel = path.relative(root, doc.uri.fsPath).split(path.sep).join('/');
     if (!rel || rel === '..' || rel.startsWith('../') || path.isAbsolute(rel)) return;
     if (rel.toLowerCase().endsWith('.md') && !includeMarkdownFiles()) return;
-    const selection = manuscriptTreeView.selection;
+    const selection = manuscriptSidebar.getSelection();
     // 当前章节已在选中项里（含按住 ⌘ 多选）时不动选择，免得把用户的多选冲成单选
     if (selection.some((i) => i.kind === 'file' && i.relativePath === rel)) {
       return;
     }
-    const item = treeProvider.ensureFileItem(rel);
-    if (!item) return;
-    void manuscriptTreeView.reveal(item, { select: true, focus: false, expand: true }).then(
-      undefined,
-      () => {
-        // 节点刚被删/改名时定位失败可忽略，下次刷新会再对齐
-      }
+    manuscriptSidebar.revealFile(rel);
+  };
+  manuscriptSidebar.onSelectionChanged = (selection) => {
+    void vscode.commands.executeCommand(
+      'setContext',
+      'gaozhi.treeMultiSelected',
+      selection.filter((i) => i.kind === 'file').length > 1
     );
+  };
+  manuscriptSidebar.onVisibilityChanged = (visible) => {
+    if (visible) scheduleTreeSelectionSync();
   };
   const scheduleTreeSelectionSync = (): void => {
     if (treeSelectionTimer) clearTimeout(treeSelectionTimer);
@@ -614,12 +632,13 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }
 
-    const snapshotItems = snapshots.map((s) => {
-      let text = '';
+    const snapshotItems = snapshots.flatMap((s) => {
+      let text: string;
       try {
         text = backupStore.readSnapshot(s);
       } catch {
-        // 読めないスナップショットは空として表示
+        // 读取失败不能作为空稿件参与恢复，真正的空备份仍可选。
+        return [];
       }
       const firstLine = text.split(/\r?\n/).find((l) => l.trim()) ?? '';
       return {
@@ -630,6 +649,13 @@ export function activate(context: vscode.ExtensionContext): void {
         text,
       };
     });
+    if (!snapshotItems.length) {
+      void vscode.window.showWarningMessage('没有可读取的备份。');
+      return;
+    }
+    if (snapshotItems.length !== snapshots.length) {
+      void vscode.window.showWarningMessage('部分备份无法读取，已跳过这些版本。');
+    }
     const pickedSnapshot = await vscode.window.showQuickPick(snapshotItems, {
       title: `从备份恢复：${displayName}（由新到旧）`,
     });
@@ -693,10 +719,26 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   // ── HTML 出力 ──
-  const writeExport = async (defaultPath: string, html: string): Promise<string | undefined> => {
+  /** 保存对话框允许改扩展名，路径也可能通过链接绕回原稿目录。 */
+  const checkExportDestination = (destination: vscode.Uri, root?: string, source?: string): void => {
+    if (destination.scheme !== 'file') return;
+    const output = destination.fsPath;
+    const stat = fs.lstatSync(output, { throwIfNoEntry: false });
+    if (stat && (!stat.isFile() || stat.nlink > 1)) {
+      throw new Error('请选择普通文件，避免通过链接覆盖原稿。');
+    }
+    const resolved = stat ? fs.realpathSync(output) : path.join(fs.realpathSync(path.dirname(output)), path.basename(output));
+    if ((source && fs.existsSync(source) && resolved === fs.realpathSync(source)) ||
+      (root && isInsideFolder(resolved, fs.realpathSync(root)) && isManuscriptFileName(resolved))) {
+      throw new Error('导出位置与原稿冲突，请另选位置。');
+    }
+  };
+
+  const writeExport = async (defaultPath: string, html: string, source?: string): Promise<string | undefined> => {
     const destination = await vscode.window.showSaveDialog({ defaultUri: vscode.Uri.file(defaultPath), filters: { HTML: ['html'] } });
     if (!destination) return undefined;
     try {
+      checkExportDestination(destination, getPrimaryWorkspaceRoot(), source);
       await vscode.workspace.fs.writeFile(destination, Buffer.from(html, 'utf-8'));
     } catch (err) {
       void vscode.window.showErrorMessage(`无法导出排版 HTML：${errorMessage(err)}`);
@@ -741,12 +783,32 @@ export function activate(context: vscode.ExtensionContext): void {
       ...exportFontOptions(cfg),
       version: __APP_VERSION__,
     });
-    const name = await writeExport(`${doc.fileName}.gaozhi.html`, html);
+    const name = await writeExport(`${doc.fileName}.gaozhi.html`, html, doc.fileName);
     if (name) {
       void vscode.window.showInformationMessage(
         `已导出排版 HTML：${name}（可在浏览器中用打印功能另存为 PDF）`
       );
     }
+  };
+
+  const readManuscripts = (root: string, files: readonly string[]): string[] | undefined => {
+    const openByPath = new Map(
+      vscode.workspace.textDocuments
+        .filter((doc) => doc.uri.scheme === 'file')
+        .map((doc) => [doc.uri.fsPath, doc])
+    );
+    const texts: string[] = [];
+    for (const rel of files) {
+      const full = path.join(root, rel);
+      try {
+        const text = openByPath.get(full)?.getText() ?? fs.readFileSync(full, 'utf-8');
+        texts.push(text.replace(/\r\n/g, '\n'));
+      } catch (err) {
+        void vscode.window.showErrorMessage(`无法读取稿件「${rel}」：${errorMessage(err)}`);
+        return undefined;
+      }
+    }
+    return texts;
   };
 
   const exportCombinedProject = async () => {
@@ -755,7 +817,7 @@ export function activate(context: vscode.ExtensionContext): void {
       void vscode.window.showWarningMessage('请先将文件夹作为工作区打开后再执行。');
       return;
     }
-    const files = getOrderedManuscriptFiles(root, includeMarkdownFiles());
+    const files = filesInTreeOrder(getOrderedManuscriptFiles(root, includeMarkdownFiles()));
     if (files.length === 0) {
       void vscode.window.showWarningMessage(
         '未找到可导出的稿件文件（.txt / .md）。'
@@ -763,16 +825,9 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     const manifest = readProjectManifest(root);
-    const combinedText = files
-      .map((rel) => {
-        const full = path.join(root, rel);
-        // 開いている原稿は未保存の編集内容を優先する
-        const openDoc = vscode.workspace.textDocuments.find((d) => d.uri.scheme === 'file' && d.fileName === full);
-        if (openDoc) return openDoc.getText();
-        return fs.existsSync(full) ? fs.readFileSync(full, 'utf-8') : '';
-      })
-      .filter((s) => s.length > 0)
-      .join('\n\n');
+    const texts = readManuscripts(root, files);
+    if (!texts) return;
+    const combinedText = texts.filter((text) => text.length > 0).join('\n\n');
 
     const cfg = readGaozhiConfigFromVscode();
     const html = generateManuscriptHtml(manifest.title, combinedText, cfg, {
@@ -789,8 +844,20 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   // ── 原稿树：新建章节 / 文件夹、合并、合并导出文本 ──
-  const resolveTreeDir = (item?: ManuscriptTreeItem): string => {
-    const selection = manuscriptTreeView?.selection ?? [];
+  // 命令也可能由其他扩展直接调用。只接受原稿树中仍然有效的项目。
+  const treeCommand = (run: (item?: ManuscriptTarget) => Promise<void>) => (item?: unknown) => {
+    if (item !== undefined && !manuscriptSidebar.isCurrentTarget(item)) return;
+    return run(item);
+  };
+
+  const checkTreeDirectory = (dir: string): boolean => {
+    if (!dir || manuscriptSidebar.isCurrentTarget({ kind: 'folder', folderPath: dir })) return true;
+    void vscode.window.showWarningMessage('目标目录已变化，请刷新原稿树后重试。');
+    return false;
+  };
+
+  const resolveTreeDir = (item?: ManuscriptTarget): string => {
+    const selection = manuscriptSidebar.getSelection();
     const source = item ?? (selection.length === 1 ? selection[0] : undefined);
     if (source?.kind === 'folder' && source.folderPath) return source.folderPath;
     if (source?.kind === 'file' && source.relativePath) {
@@ -814,7 +881,7 @@ export function activate(context: vscode.ExtensionContext): void {
     root: string,
     dir: string,
     includeMd: boolean
-  ): { name: string; relPath: string; abs: string } | string => {
+  ): { relPath: string; abs: string } | string => {
     const trimmed = input.trim();
     if (!trimmed) return '文件名不能为空';
     if (/[\\/]/.test(trimmed)) return '只填文件名，不含文件夹（先选中卷再新建）';
@@ -826,12 +893,16 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!ext) name = `${name}${includeMd ? '.md' : '.txt'}`;
     else if (ext !== '.md' && ext !== '.txt') return '只支持 .md 或 .txt 稿件';
     else if (ext === '.md' && !includeMd) return '当前设置不接收 .md，请用 .txt';
+    if (!isManuscriptTreePath(name, includeMd)) return '这个文件名会被原稿树跳过，请换一个名字';
     const relPath = dir ? `${dir}/${name}` : name;
     if (fs.existsSync(path.join(root, relPath))) return `已存在「${relPath}」`;
-    return { name, relPath, abs: path.join(root, relPath) };
+    return { relPath, abs: path.join(root, relPath) };
   };
 
-  const createManuscriptFile = async (item?: ManuscriptTreeItem): Promise<void> => {
+  const createManuscriptFile = async (
+    item?: ManuscriptTarget,
+    insertAfterRel?: string
+  ): Promise<void> => {
     const root = getPrimaryWorkspaceRoot();
     if (!root) {
       void vscode.window.showWarningMessage('请先打开写作文件夹。');
@@ -841,32 +912,46 @@ export function activate(context: vscode.ExtensionContext): void {
     const includeMd = includeMarkdownFiles();
     const input = await vscode.window.showInputBox({
       title: `新建章节${dir ? ` · ${dir}` : ''}`,
-      prompt: '文件名（.md 或 .txt，可省略扩展名）',
+      prompt: insertAfterRel
+        ? `文件名（会排在「${path.posix.basename(insertAfterRel)}」下方；.md 或 .txt，可省略扩展名）`
+        : '文件名（.md 或 .txt，可省略扩展名）',
       value: includeMd ? '新章节.md' : '新章节.txt',
       validateInput: (value) => {
         const result = normalizeNewManuscript(value.trim(), root, dir, includeMd);
         return typeof result === 'string' ? result : undefined;
       },
     });
-    if (input === undefined) return;
+    if (input === undefined || root !== getPrimaryWorkspaceRoot()) return;
+    // 输入框打开期间文件可能被改名/移动/删除：确认时重新核对目录与锚点
+    if (!checkTreeDirectory(dir)) return;
+    if (insertAfterRel) {
+      const anchorDir = path.posix.dirname(insertAfterRel);
+      const anchorExists = manuscriptSidebar.isCurrentTarget({ kind: 'file', relativePath: insertAfterRel });
+      if (!anchorExists || (anchorDir === '.' ? '' : anchorDir) !== dir) {
+        void vscode.window.showWarningMessage('作为锚点的章节已不存在或已移动，请重新选择位置再新建。');
+        return;
+      }
+    }
     const normalized = normalizeNewManuscript(input, root, dir, includeMd);
     if (typeof normalized === 'string') {
       void vscode.window.showWarningMessage(normalized);
       return;
     }
     try {
-      fs.mkdirSync(path.dirname(normalized.abs), { recursive: true });
-      fs.writeFileSync(normalized.abs, '', 'utf-8');
+      fs.writeFileSync(normalized.abs, '', { encoding: 'utf-8', flag: 'wx' });
     } catch (err) {
       void vscode.window.showErrorMessage(`无法新建章节：${errorMessage(err)}`);
       return;
     }
-    const ordered = getOrderedManuscriptFiles(root, includeMd);
     const manifest = readProjectManifest(root);
     if (!manifest.unreadable) {
-      const files = ordered.filter((rel) => rel !== normalized.relPath);
+      const { manifestFiles } = readManuscriptTree(root, includeMd, manifest);
+      const files = manifestFiles.filter((rel) => rel !== normalized.relPath);
       let insertAt = files.length;
-      if (dir) {
+      const anchor = insertAfterRel ? files.indexOf(insertAfterRel) : -1;
+      if (anchor >= 0) {
+        insertAt = anchor + 1;
+      } else if (dir) {
         let last = -1;
         files.forEach((rel, index) => {
           if (rel.startsWith(`${dir}/`)) last = index;
@@ -877,11 +962,31 @@ export function activate(context: vscode.ExtensionContext): void {
       manifest.files = files;
       writeManifestSafely(root, manifest, `章节「${normalized.relPath}」已创建`);
     }
-    treeProvider.refresh();
+    manuscriptSidebar.refresh();
     await openManuscriptInGaozhi(normalized.abs);
   };
 
-  const createManuscriptFolder = async (item?: ManuscriptTreeItem): Promise<void> => {
+  const createManuscriptFileBelow = async (item?: ManuscriptTarget): Promise<void> => {
+    const root = getPrimaryWorkspaceRoot();
+    if (!root) {
+      void vscode.window.showWarningMessage('请先打开写作文件夹。');
+      return;
+    }
+    const selection = manuscriptSidebar.getSelection();
+    const target =
+      item?.kind === 'file'
+        ? item
+        : selection.length === 1 && selection[0].kind === 'file'
+          ? selection[0]
+          : undefined;
+    if (!target?.relativePath) {
+      void vscode.window.showWarningMessage('请在原稿树里选中一个章节，再在它下方新建章节。');
+      return;
+    }
+    await createManuscriptFile(target, target.relativePath);
+  };
+
+  const createManuscriptFolder = async (item?: ManuscriptTarget): Promise<void> => {
     const root = getPrimaryWorkspaceRoot();
     if (!root) {
       void vscode.window.showWarningMessage('请先打开写作文件夹。');
@@ -904,15 +1009,16 @@ export function activate(context: vscode.ExtensionContext): void {
         return undefined;
       },
     });
-    if (input === undefined) return;
+    if (input === undefined || root !== getPrimaryWorkspaceRoot()) return;
+    if (!checkTreeDirectory(parent)) return;
     const name = input.trim();
     try {
-      fs.mkdirSync(path.join(root, parent, name), { recursive: true });
+      fs.mkdirSync(path.join(root, parent, name));
     } catch (err) {
       void vscode.window.showErrorMessage(`无法新建文件夹：${errorMessage(err)}`);
       return;
     }
-    treeProvider.refresh();
+    manuscriptSidebar.refresh();
   };
 
   const mergeSelectedManuscripts = async (): Promise<void> => {
@@ -922,17 +1028,17 @@ export function activate(context: vscode.ExtensionContext): void {
       void vscode.window.showWarningMessage('.gaozhi.json 格式有误，未合并；请先修正该文件。');
       return;
     }
-    const selected = (manuscriptTreeView?.selection ?? []).filter(
-      (i) => i.kind === 'file' && Boolean(i.relativePath)
-    );
+    const selected = manuscriptSidebar
+      .getSelection()
+      .filter((i): i is Extract<ManuscriptTarget, { kind: 'file' }> => i.kind === 'file');
     if (selected.length < 2) {
       void vscode.window.showWarningMessage(`请在原稿树里按住 ${process.platform === 'darwin' ? '⌘' : 'Ctrl'} 选中至少两章再合并。`);
       return;
     }
     const includeMd = includeMarkdownFiles();
-    const selectedSet = new Set(selected.map((i) => i.relativePath as string));
+    const selectedSet = new Set(selected.map((i) => i.relativePath));
     const ordered = getOrderedManuscriptFiles(root, includeMd);
-    const picked = ordered.filter((rel) => selectedSet.has(rel));
+    const picked = filesInTreeOrder(ordered).filter((rel) => selectedSet.has(rel));
     if (picked.length < 2) {
       void vscode.window.showWarningMessage('选中的章节不存在或少于两章。');
       return;
@@ -949,40 +1055,37 @@ export function activate(context: vscode.ExtensionContext): void {
         return typeof result === 'string' ? result : undefined;
       },
     });
-    if (input === undefined) return;
+    if (input === undefined || root !== getPrimaryWorkspaceRoot()) return;
     const normalized = normalizeNewManuscript(input, root, targetDir, includeMd);
     if (typeof normalized === 'string') {
       void vscode.window.showWarningMessage(normalized);
       return;
     }
-    const texts = picked.map((rel) => {
-      const full = path.join(root, rel);
-      const open = vscode.workspace.textDocuments.find((d) => d.uri.scheme === 'file' && d.uri.fsPath === full);
-      if (open) return open.getText();
-      try {
-        return fs.readFileSync(full, 'utf-8');
-      } catch {
-        return '';
-      }
-    });
-    const mergedText = texts.map((text) => text.replace(/\r\n/g, '\n')).join('\n\n');
+    const manifest = readProjectManifest(root);
+    if (manifest.unreadable) {
+      void vscode.window.showWarningMessage('.gaozhi.json 格式有误，未合并；请先修正该文件。');
+      return;
+    }
+    if (!picked.every((relativePath) => manuscriptSidebar.isCurrentTarget({ kind: 'file', relativePath }))) {
+      void vscode.window.showWarningMessage('所选章节已变化，请刷新原稿树后重新合并。');
+      return;
+    }
+    const texts = readManuscripts(root, picked);
+    if (!texts) return;
     try {
-      fs.writeFileSync(normalized.abs, mergedText, 'utf-8');
+      fs.writeFileSync(normalized.abs, texts.join('\n\n'), { encoding: 'utf-8', flag: 'wx' });
     } catch (err) {
       void vscode.window.showErrorMessage(`无法写入合并文件：${errorMessage(err)}`);
       return;
     }
-    const all = getOrderedManuscriptFiles(root, includeMd);
-    const manifest = readProjectManifest(root);
-    const files = all.slice();
-    const newAt = files.indexOf(normalized.relPath);
-    if (newAt >= 0) files.splice(newAt, 1);
+    const { manifestFiles } = readManuscriptTree(root, includeMd, manifest);
+    const files = manifestFiles.filter((rel) => rel !== normalized.relPath);
     const after = files.indexOf(picked[picked.length - 1]);
     if (after >= 0) files.splice(after + 1, 0, normalized.relPath);
     else files.push(normalized.relPath);
     manifest.files = files;
     const manifestOk = writeManifestSafely(root, manifest, `合并文件「${normalized.relPath}」已写入`);
-    treeProvider.refresh();
+    manuscriptSidebar.refresh();
     await openManuscriptInGaozhi(normalized.abs);
     if (manifestOk) {
       void vscode.window.showInformationMessage(`已合并 ${picked.length} 章为「${normalized.relPath}」，原文件保留。`);
@@ -1009,7 +1112,7 @@ export function activate(context: vscode.ExtensionContext): void {
       scope = picked.folder;
     }
     const includeMd = includeMarkdownFiles();
-    const all = getOrderedManuscriptFiles(root, includeMd);
+    const all = filesInTreeOrder(getOrderedManuscriptFiles(root, includeMd));
     const files = scope ? all.filter((rel) => rel.startsWith(`${scope}/`)) : all;
     if (files.length === 0) {
       void vscode.window.showWarningMessage(scope ? `「${scope}」里还没有章节。` : '还没有可导出的章节。');
@@ -1039,21 +1142,12 @@ export function activate(context: vscode.ExtensionContext): void {
       void vscode.window.showWarningMessage('导出文件请保存到写作文件夹之外，放到里面会被原稿树当成新章节。');
       return;
     }
-    const texts = files
-      .map((rel) => {
-        const full = path.join(root, rel);
-        const open = vscode.workspace.textDocuments.find((d) => d.uri.scheme === 'file' && d.uri.fsPath === full);
-        if (open) return open.getText();
-        try {
-          return fs.readFileSync(full, 'utf-8');
-        } catch {
-          return '';
-        }
-      })
-      .filter((text) => text.length > 0)
-      .map((text) => text.replace(/\r\n/g, '\n'));
+    const texts = readManuscripts(root, files);
+    if (!texts) return;
+    const output = texts.filter((text) => text.length > 0).join('\n\n');
     try {
-      await vscode.workspace.fs.writeFile(destination, Buffer.from(`${texts.join('\n\n')}\n`, 'utf-8'));
+      checkExportDestination(destination, root);
+      await vscode.workspace.fs.writeFile(destination, Buffer.from(`${output}\n`, 'utf-8'));
     } catch (err) {
       void vscode.window.showErrorMessage(`无法导出：${errorMessage(err)}`);
       return;
@@ -1061,28 +1155,34 @@ export function activate(context: vscode.ExtensionContext): void {
     void vscode.window.showInformationMessage(`已合并导出 ${files.length} 章：${path.basename(destination.fsPath)}`);
   };
 
-  const treeTargets = (item?: ManuscriptTreeItem): ManuscriptTreeItem[] => {
-    const selectable = (i: ManuscriptTreeItem) => i.kind === 'file' || i.kind === 'folder';
-    const selection = (manuscriptTreeView?.selection ?? []).filter(selectable);
-    if (selection.length > 0 && (!item || selection.includes(item))) return selection;
+  const sameTreeTarget = (a: ManuscriptTarget, b: ManuscriptTarget): boolean => {
+    if (a.kind === 'file' && b.kind === 'file') return a.relativePath === b.relativePath;
+    if (a.kind === 'folder' && b.kind === 'folder') return a.folderPath === b.folderPath;
+    return false;
+  };
+
+  const treeTargets = (item?: ManuscriptTarget): ManuscriptTarget[] => {
+    const selectable = (i: ManuscriptTarget) => i.kind === 'file' || i.kind === 'folder';
+    const selection = manuscriptSidebar.getSelection().filter(selectable);
+    if (selection.length > 0 && (!item || selection.some((t) => sameTreeTarget(t, item)))) return selection;
     if (item && selectable(item)) return [item];
     return selection;
   };
 
-  const targetPathOf = (root: string, item: ManuscriptTreeItem): string => {
+  const targetPathOf = (root: string, item: ManuscriptTarget): string => {
     const rel = item.kind === 'file' ? item.relativePath : item.folderPath;
     return path.join(root, rel ?? '');
   };
 
-  const openTreeItem = async (item?: ManuscriptTreeItem): Promise<void> => {
+  const openTreeItem = async (item?: ManuscriptTarget): Promise<void> => {
     const root = getPrimaryWorkspaceRoot();
     if (!root) return;
-    const target = item?.kind === 'file' ? item : (manuscriptTreeView?.selection ?? []).find((i) => i.kind === 'file');
+    const target = item?.kind === 'file' ? item : (manuscriptSidebar.getSelection()).find((i) => i.kind === 'file');
     if (!target?.relativePath) return;
     await openManuscriptInGaozhi(path.join(root, target.relativePath));
   };
 
-  const revealTreeItemInOS = async (item?: ManuscriptTreeItem): Promise<void> => {
+  const revealTreeItemInOS = async (item?: ManuscriptTarget): Promise<void> => {
     const root = getPrimaryWorkspaceRoot();
     if (!root) return;
     const targets = treeTargets(item);
@@ -1097,7 +1197,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
-  const copyTreeItemPath = async (item?: ManuscriptTreeItem): Promise<void> => {
+  const copyTreeItemPath = async (item?: ManuscriptTarget): Promise<void> => {
     const root = getPrimaryWorkspaceRoot();
     if (!root) return;
     const targets = treeTargets(item);
@@ -1107,10 +1207,10 @@ export function activate(context: vscode.ExtensionContext): void {
     void vscode.window.showInformationMessage(targets.length === 1 ? '已复制路径。' : `已复制 ${targets.length} 个路径。`);
   };
 
-  const renameTreeItem = async (item?: ManuscriptTreeItem): Promise<void> => {
+  const renameTreeItem = async (item?: ManuscriptTarget): Promise<void> => {
     const root = getPrimaryWorkspaceRoot();
     if (!root) return;
-    const selection = (manuscriptTreeView?.selection ?? []).filter((i) => i.kind === 'file' || i.kind === 'folder');
+    const selection = (manuscriptSidebar.getSelection()).filter((i) => i.kind === 'file' || i.kind === 'folder');
     const target =
       item && (item.kind === 'file' || item.kind === 'folder')
         ? item
@@ -1153,6 +1253,9 @@ export function activate(context: vscode.ExtensionContext): void {
           else if (ext !== '.md' && ext !== '.txt') return '只支持 .md 或 .txt 稿件';
           else if (ext === '.md' && !includeMarkdownFiles()) return '当前设置不接收 .md，请保留 .txt';
         }
+        if (!isFolder && !isManuscriptTreePath(finalName, includeMarkdownFiles())) {
+          return '这个文件名会被原稿树跳过，请换一个名字';
+        }
         if (finalName === oldName) return undefined;
         const rel = parent ? `${parent}/${finalName}` : finalName;
         // 大小写不敏感的文件系统上允许只改大小写（a.txt → A.txt）
@@ -1162,15 +1265,20 @@ export function activate(context: vscode.ExtensionContext): void {
         return undefined;
       },
     });
-    if (input === undefined) return;
+    if (input === undefined || root !== getPrimaryWorkspaceRoot()) return;
     let newName = input.trim();
     if (!isFolder && !path.extname(newName)) newName += path.posix.extname(oldName);
     if (newName === oldName) return;
+    if (!manuscriptSidebar.isCurrentTarget(target)) return;
     const newRel = parent ? `${parent}/${newName}` : newName;
     const newAbs = path.join(root, newRel);
 
-    const orderedBefore = getOrderedManuscriptFiles(root, includeMarkdownFiles());
-    const manifest = readProjectManifest(root);
+    const before = readProjectManifest(root);
+    if (before.unreadable) {
+      void vscode.window.showWarningMessage('.gaozhi.json 格式有误，未重命名；请先修正该文件。');
+      return;
+    }
+    const { manifestFiles: orderedBefore } = readManuscriptTree(root, includeMarkdownFiles(), before);
     try {
       await vscode.workspace.fs.rename(vscode.Uri.file(oldAbs), vscode.Uri.file(newAbs), { overwrite: false });
     } catch (err) {
@@ -1179,7 +1287,9 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const mapRel = (rel: string): string =>
       rel === oldRel ? newRel : rel.startsWith(`${oldRel}/`) ? `${newRel}${rel.slice(oldRel.length)}` : rel;
-    manifest.files = orderedBefore.map(mapRel);
+    const manifest = readProjectManifest(root);
+    const entries = manifest.files.length > 0 ? manifest.files : orderedBefore;
+    manifest.files = [...new Set(entries.map(mapRel))];
     if (isFolder && manifest.dirOrder) manifest.dirOrder = manifest.dirOrder.map(mapRel);
     const manifestOk = writeManifestSafely(root, manifest, `「${oldRel}」已重命名为「${newRel}」`);
     let skippedMigration = false;
@@ -1196,7 +1306,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const newUri = vscode.Uri.file(newAbs).toString();
       if (!moveBackupForPath(oldUri, newUri, newName)) skippedMigration = true;
     }
-    treeProvider.refresh();
+    manuscriptSidebar.refresh();
     if (skippedMigration) {
       void vscode.window.showWarningMessage('目标路径已有自动备份，原位置的备份没有迁移过去。');
     }
@@ -1205,16 +1315,16 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
-  const deleteTreeItems = async (item?: ManuscriptTreeItem): Promise<void> => {
+  const deleteTreeItems = async (item?: ManuscriptTarget): Promise<void> => {
     const root = getPrimaryWorkspaceRoot();
     if (!root) return;
     const rawTargets = treeTargets(item);
-    const relOf = (t: ManuscriptTreeItem) => (t.kind === 'folder' ? t.folderPath! : t.relativePath!);
+    const relOf = (t: ManuscriptTarget) => (t.kind === 'folder' ? t.folderPath! : t.relativePath!);
     // 同时选中了文件夹和里面的文件时只留文件夹，避免同一项删两遍
     const targets = rawTargets.filter((t) => {
       const rel = relOf(t);
       return !rawTargets.some(
-        (other) => other !== t && other.kind === 'folder' && rel.startsWith(`${other.folderPath}/`)
+        (other) => !sameTreeTarget(other, t) && other.kind === 'folder' && rel.startsWith(`${other.folderPath}/`)
       );
     });
     if (targets.length === 0) {
@@ -1239,14 +1349,20 @@ export function activate(context: vscode.ExtensionContext): void {
       },
       '移到废纸篓'
     );
-    if (choice !== '移到废纸篓') return;
-
-    const orderedBefore = getOrderedManuscriptFiles(root, includeMarkdownFiles());
-    const manifest = readProjectManifest(root);
+    if (choice !== '移到废纸篓' || root !== getPrimaryWorkspaceRoot()) return;
+    const before = readProjectManifest(root);
+    if (before.unreadable) {
+      void vscode.window.showWarningMessage('.gaozhi.json 格式有误，未删除；请先修正该文件。');
+      return;
+    }
+    const { manifestFiles: orderedBefore } = readManuscriptTree(root, includeMarkdownFiles(), before);
     const deleted: string[] = [];
     let failed = 0;
-    for (const rel of rels) {
+    for (const [index, rel] of rels.entries()) {
       try {
+        if (root !== getPrimaryWorkspaceRoot() || !manuscriptSidebar.isCurrentTarget(targets[index])) {
+          throw new Error('目标已变化，请刷新原稿树后重试。');
+        }
         await vscode.workspace.fs.delete(vscode.Uri.file(path.join(root, rel)), {
           recursive: true,
           useTrash: true,
@@ -1260,10 +1376,12 @@ export function activate(context: vscode.ExtensionContext): void {
     let manifestOk = true;
     if (deleted.length > 0) {
       const gone = (f: string) => deleted.some((d) => f === d || f.startsWith(`${d}/`));
-      manifest.files = orderedBefore.filter((f) => !gone(f));
+      const manifest = readProjectManifest(root);
+      const entries = manifest.files.length > 0 ? manifest.files : orderedBefore;
+      manifest.files = entries.filter((f) => !gone(f));
       if (manifest.dirOrder) manifest.dirOrder = manifest.dirOrder.filter((d) => !gone(d));
       manifestOk = writeManifestSafely(root, manifest, `所选 ${deleted.length} 项已移到废纸篓`);
-      treeProvider.refresh();
+      manuscriptSidebar.refresh();
     }
     if (failed === 0 && manifestOk) {
       void vscode.window.showInformationMessage(`已移到废纸篓：${deleted.length} 项。`);
@@ -1276,6 +1394,9 @@ export function activate(context: vscode.ExtensionContext): void {
   editorProvider.onSelectionStats = (chars, docUri) => statusBar.setSelectionChars(chars, docUri);
 
   editorProvider.onActiveDocumentChanged = () => {
+    scheduleTreeSelectionSync();
+  };
+  editorProvider.onEditorFocused = () => {
     scheduleTreeSelectionSync();
   };
 
@@ -1339,27 +1460,37 @@ export function activate(context: vscode.ExtensionContext): void {
     editorProvider.focusActiveEditor();
   };
 
-  // ── 原稿ツリー（入力のたびではなく、保存・ファイル増減・設定変更時に更新） ──
-  const manuscriptWatcher = vscode.workspace.createFileSystemWatcher('**/*.{txt,md}', false, true, false);
-  const manifestWatcher = vscode.workspace.createFileSystemWatcher('**/.gaozhi.json');
+  const syncAssociations = (root: string): boolean => {
+    try {
+      return syncGaozhiAssociations(root, includeMarkdownFiles());
+    } catch (err) {
+      void vscode.window.showWarningMessage(`无法同步稿纸编辑器关联：${errorMessage(err)}`);
+      return false;
+    }
+  };
 
-  manuscriptTreeView = vscode.window.createTreeView('gaozhi.manuscriptTree', {
-    treeDataProvider: treeProvider,
-    dragAndDropController: treeProvider,
-    showCollapseAll: true,
-    canSelectMany: true,
-  });
+  // ── 原稿ツリー（入力のたびではなく、保存・ファイル増減・設定変更時に更新） ──
+  const manuscriptWatcher = vscode.workspace.createFileSystemWatcher('**/*.{[tT][xX][tT],[mM][dD]}');
+  const manifestWatcher = vscode.workspace.createFileSystemWatcher('**/.gaozhi.json');
+  const onManifestChanged = (uri: vscode.Uri): void => {
+    const root = getPrimaryWorkspaceRoot();
+    if (root && uri.scheme === 'file' && path.relative(root, uri.fsPath) === GAOZHI_PROJECT_FILE) {
+      syncFolderContext();
+    }
+  };
 
   context.subscriptions.push(
+    manuscriptSidebar,
     statusBar,
     writingClock,
     manuscriptWatcher,
     manifestWatcher,
-    manuscriptWatcher.onDidCreate(() => treeProvider.refresh()),
-    manuscriptWatcher.onDidDelete(() => treeProvider.refresh()),
-    manifestWatcher.onDidCreate(syncFolderContext),
-    manifestWatcher.onDidChange(syncFolderContext),
-    manifestWatcher.onDidDelete(syncFolderContext),
+    manuscriptWatcher.onDidCreate((uri) => refreshForManuscript(uri, true)),
+    manuscriptWatcher.onDidChange(refreshForManuscript),
+    manuscriptWatcher.onDidDelete((uri) => refreshForManuscript(uri, true)),
+    manifestWatcher.onDidCreate(onManifestChanged),
+    manifestWatcher.onDidChange(onManifestChanged),
+    manifestWatcher.onDidDelete(onManifestChanged),
     vscode.workspace.registerTextDocumentContentProvider(BACKUP_SCHEME, backupContentProvider),
     vscode.window.registerCustomEditorProvider(
       GaozhiEditorProvider.viewType,
@@ -1369,7 +1500,9 @@ export function activate(context: vscode.ExtensionContext): void {
         supportsMultipleEditorsPerDocument: false,
       }
     ),
-    manuscriptTreeView,
+    vscode.window.registerWebviewViewProvider(ManuscriptSidebarProvider.viewType, manuscriptSidebar, {
+      webviewOptions: { retainContextWhenHidden: true },
+    }),
     vscode.workspace.onDidRenameFiles((event) => {
       const skipped: string[] = [];
       for (const { oldUri, newUri } of event.files) {
@@ -1381,13 +1514,6 @@ export function activate(context: vscode.ExtensionContext): void {
           `目标位置已有自动备份，这些章节的旧备份没有迁移：${skipped.join('、')}`
         );
       }
-    }),
-    manuscriptTreeView.onDidChangeSelection(() => {
-      void vscode.commands.executeCommand(
-        'setContext',
-        'gaozhi.treeMultiSelected',
-        (manuscriptTreeView?.selection ?? []).filter((i) => i.kind === 'file').length > 1
-      );
     }),
     vscode.commands.registerCommand('gaozhi.enableFolder', async () => {
       const root = getPrimaryWorkspaceRoot();
@@ -1495,38 +1621,43 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.window.onDidChangeActiveTextEditor(syncBackupDiffContext),
     vscode.commands.registerCommand(
       'gaozhi.openTreeItem',
-      (item?: ManuscriptTreeItem) => openTreeItem(item)
+      treeCommand(openTreeItem)
     ),
     vscode.commands.registerCommand(
       'gaozhi.revealTreeItemInOS',
-      (item?: ManuscriptTreeItem) => revealTreeItemInOS(item)
+      treeCommand(revealTreeItemInOS)
     ),
     vscode.commands.registerCommand(
       'gaozhi.copyTreeItemPath',
-      (item?: ManuscriptTreeItem) => copyTreeItemPath(item)
+      treeCommand(copyTreeItemPath)
     ),
     vscode.commands.registerCommand(
       'gaozhi.renameTreeItem',
-      (item?: ManuscriptTreeItem) => renameTreeItem(item)
+      treeCommand(renameTreeItem)
     ),
     vscode.commands.registerCommand(
       'gaozhi.deleteTreeItems',
-      (item?: ManuscriptTreeItem) => deleteTreeItems(item)
+      treeCommand(deleteTreeItems)
     ),
     vscode.commands.registerCommand(
       'gaozhi.newManuscriptFile',
-      (item?: ManuscriptTreeItem) => createManuscriptFile(item)
+      treeCommand(createManuscriptFile)
+    ),
+    vscode.commands.registerCommand(
+      'gaozhi.newManuscriptFileBelow',
+      treeCommand(createManuscriptFileBelow)
     ),
     vscode.commands.registerCommand(
       'gaozhi.newManuscriptFolder',
-      (item?: ManuscriptTreeItem) => createManuscriptFolder(item)
+      treeCommand(createManuscriptFolder)
     ),
     vscode.commands.registerCommand('gaozhi.mergeManuscriptFiles', () => mergeSelectedManuscripts()),
     vscode.commands.registerCommand('gaozhi.exportProjectMergedText', () => exportMergedText('')),
     vscode.commands.registerCommand(
       'gaozhi.exportFolderMergedText',
-      (item?: ManuscriptTreeItem) => {
-        const selected = manuscriptTreeView?.selection ?? [];
+      (item?: ManuscriptTarget) => {
+        if (item !== undefined && !manuscriptSidebar.isCurrentTarget(item)) return;
+        const selected = manuscriptSidebar.getSelection();
         const folder =
           item?.kind === 'folder'
             ? item.folderPath
@@ -1537,7 +1668,10 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     ),
     vscode.commands.registerCommand('gaozhi.refreshTree', () => {
-      treeProvider.refresh();
+      manuscriptSidebar.refresh();
+    }),
+    vscode.commands.registerCommand('gaozhi.collapseAllTree', () => {
+      manuscriptSidebar.collapseAll();
     }),
     // 无干扰写作：调用 VS Code 内置的 Zen 模式（隐藏侧栏、活动栏、标签页），同时把稿纸顶栏收起
     vscode.commands.registerCommand('gaozhi.toggleZen', toggleZenMode),
@@ -1598,44 +1732,37 @@ export function activate(context: vscode.ExtensionContext): void {
     // 状态栏跟着「活动标签页」走，不看 activeTextEditor：
     // 点稿纸工具栏时 activeTextEditor 可能被报成另一个文本编辑器，字数会串台。
     vscode.window.onDidChangeActiveTextEditor(() => {
-      handleDocumentUpdated(resolveStatusDocument());
+      handleDocumentUpdated();
       scheduleTreeSelectionSync();
     }),
     // 两个稿纸标签之间切换时 activeTextEditor 不会变（都为空），所以标签变化也要刷
     vscode.window.tabGroups.onDidChangeTabs(() => {
-      handleDocumentUpdated(resolveStatusDocument());
+      handleDocumentUpdated();
       scheduleTreeSelectionSync();
     }),
-    manuscriptTreeView.onDidChangeVisibility((e) => {
-      if (e.visible) scheduleTreeSelectionSync();
-    }),
     vscode.workspace.onDidChangeTextDocument((e) => {
-      if (e.contentChanges.length > 0) scheduleBackup(e.document);
+      if (e.contentChanges.length === 0) return;
+      scheduleBackup(e.document);
+      if (vscode.window.activeTextEditor?.document === e.document) handleDocumentUpdated();
     }),
     vscode.workspace.onDidCloseTextDocument((doc) => {
+      backupAdoptChecked.delete(doc.uri.toString());
       if (doc.uri.scheme === BACKUP_SCHEME && doc.uri.path.startsWith('/current/')) {
         currentTexts.delete(doc.uri.path.slice('/current/'.length));
       }
       if (backupTimers.has(doc.uri.toString())) backupNow(doc);
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
-      if (backupTimers.has(doc.uri.toString())) backupNow(doc);
-      // 只有「会出现在原稿树里的文件」保存时才刷新。
-      // 原来保存任何文档（.ts、settings.json、README）都把整个树重读重算一遍：
-      // 每次刷新同步读盘并统计全部稿件，300 万字约 218ms，扩展宿主线程直接卡住。
-      // .txt / .md 的新增与删除另有 fileSystemWatcher 兜着，不会漏掉。
-      if (isManuscriptInTree(doc)) treeProvider.refresh();
+      const key = doc.uri.toString();
+      if (doc.isDirty && backupTimers.has(key)) backupNow(doc);
+      else cancelScheduledBackup(key);
+      refreshForManuscript(doc.uri);
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration('gaozhi.charsPerLine') || e.affectsConfiguration('gaozhi.linesPerPage')) {
-        treeProvider.refresh();
-      }
       if (e.affectsConfiguration('gaozhi.includeMarkdown')) {
         const syncRoot = getPrimaryWorkspaceRoot();
-        if (syncRoot) {
-          syncGaozhiAssociations(syncRoot, includeMarkdownFiles());
-        }
-        treeProvider.refresh();
+        if (syncRoot) syncAssociations(syncRoot);
+        manuscriptSidebar.requestRefresh();
       }
       if (
         e.affectsConfiguration('gaozhi.pomodoro.focusMinutes') ||
@@ -1661,14 +1788,15 @@ export function activate(context: vscode.ExtensionContext): void {
   // 启动时把「已启用文件夹」的接管范围与当前设置对齐：
   // 老版本会把 *.md 也写进 editorAssociations，若 includeMarkdown 关闭需撤掉
   const bootRoot = getPrimaryWorkspaceRoot();
-  const synced =
-    Boolean(bootRoot) && isFolderGaozhiEnabled(bootRoot!) && syncGaozhiAssociations(bootRoot!, includeMarkdownFiles());
+  const synced = bootRoot && folderEnabled ? syncAssociations(bootRoot) : false;
   void releaseMarkdownTabs().then((released) => {
     if (released > 0) {
       void vscode.window.setStatusBarMessage(`已把 ${released} 个 .md 标签页交回普通编辑器`, 5000);
     } else if (synced) {
       void vscode.window.setStatusBarMessage('稿纸已按设置只接管 .txt（.md 交回普通编辑器）', 5000);
     }
+  }, (err: unknown) => {
+    void vscode.window.showErrorMessage(`无法切换 Markdown 编辑器：${errorMessage(err)}`);
   });
 }
 

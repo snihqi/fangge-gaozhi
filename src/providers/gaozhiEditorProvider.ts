@@ -113,6 +113,9 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
   /** 活动稿纸标签变化时通知外部（切标签 / 切到别的编辑器）；参数是当前活动文档 */
   public onActiveDocumentChanged?: (document: vscode.TextDocument | undefined) => void;
 
+  /** 用户点回稿纸编辑器（焦点回到页面） */
+  public onEditorFocused?: () => void;
+
   /** webview 里按 Esc 要求退出禅模式并恢复顶栏 */
   public onExitZen?: () => void;
 
@@ -315,7 +318,12 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
 
     const msgSubscription = webviewPanel.webview.onDidReceiveMessage(
       async (msg: WebviewToHostMessage) => {
+        if (!msg || typeof msg !== 'object') return;
         switch (msg.type) {
+          case 'EDITOR_FOCUSED': {
+            if (webviewPanel.active) this.onEditorFocused?.();
+            break;
+          }
           case 'READY': {
             this.readyPanels.add(webviewPanel);
             postToWebview({
@@ -331,6 +339,7 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
             break;
           }
           case 'EDIT_TEXT': {
+            if (!Number.isSafeInteger(msg.id)) return;
             // 按键路径：只收改动片段、只回版本号（不再整篇往返，见 core/editSync.ts）
             const plan = planHostEdit(asHostDoc(document), msg);
             let applied = false;
@@ -345,14 +354,18 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
                 ),
                 plan.text
               );
-              applied = await vscode.workspace.applyEdit(edit);
+              try {
+                applied = await vscode.workspace.applyEdit(edit);
+              } catch {
+                // 仍回复编辑失败，让页面保全未同步的本地内容。
+              }
             }
             if (plan && editAccepted(plan, applied, document.version)) {
               postToWebview({ type: 'EDIT_RESULT', id: msg.id, accepted: true, version: document.version });
             } else {
               // 规划了但没落地（applyEdit 失败、期间有别的改动）：这次规划不能留着，
               // 否则以后某次外部改动可能被误认成「自己刚发的」而不广播。
-              if (plan) ownEdit = undefined;
+              if (ownEdit === plan) ownEdit = undefined;
               postToWebview({
                 type: 'EDIT_RESULT',
                 id: msg.id,
@@ -364,12 +377,14 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
             break;
           }
           case 'PRESERVE_CONFLICT': {
+            if (typeof msg.text !== 'string') return;
             const recovered = await vscode.workspace.openTextDocument({ content: msg.text, language: document.languageId });
             await vscode.window.showTextDocument(recovered, { preview: false, viewColumn: vscode.ViewColumn.Beside });
             void vscode.window.showWarningMessage('稿件编辑发生冲突，未同步的内容已转移到新的未保存文档中，请确认后保存。');
             break;
           }
           case 'UPDATE_CONFIG': {
+            if (!msg.partialConfig || typeof msg.partialConfig !== 'object' || Array.isArray(msg.partialConfig)) return;
             const cfg = vscode.workspace.getConfiguration('gaozhi');
             const target = vscode.workspace.workspaceFolders?.length
               ? vscode.ConfigurationTarget.Workspace
@@ -387,10 +402,12 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
             break;
           }
           case 'CURSOR_CHANGED': {
+            if (!Number.isSafeInteger(msg.offset) || msg.offset < 0) return;
             this.saveCursorOffset(document, msg.offset);
             break;
           }
           case 'SELECTION_STATS': {
+            if (msg.chars !== null && (!Number.isSafeInteger(msg.chars) || msg.chars < 0)) return;
             if (webviewPanel.active) {
               this.onSelectionStats?.(msg.chars, document.uri.toString());
             }
@@ -444,6 +461,7 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
             break;
           }
           case 'ZEN_LAYOUT_CHANGED': {
+            if (typeof msg.zen !== 'boolean') return;
             // 后台标签页的 webview 可能被压成 0 宽而误报 false，只认当前活动稿纸
             if (webviewPanel.active && this.toolbarHidden !== msg.zen) {
               this.setToolbarHidden(msg.zen);
@@ -451,6 +469,8 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
             break;
           }
           case 'PAGE_STATUS': {
+            if (!Number.isSafeInteger(msg.current) || !Number.isSafeInteger(msg.total) ||
+              msg.current < 1 || msg.current > msg.total) return;
             if (webviewPanel.active) {
               this.onPageStatus?.(document.uri.toString(), msg.current, msg.total);
             }
@@ -461,6 +481,7 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
             break;
           }
           case 'COPY_TEXT': {
+            if (typeof msg.text !== 'string' || (msg.requestId !== undefined && !Number.isSafeInteger(msg.requestId))) return;
             let ok = true;
             try {
               await vscode.env.clipboard.writeText(msg.text);
@@ -481,6 +502,7 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
             break;
           }
           case 'REQUEST_PASTE': {
+            if (msg.id !== undefined && !Number.isSafeInteger(msg.id)) return;
             try {
               const text = await vscode.env.clipboard.readText();
               postToWebview({ type: 'INSERT_PLAIN_TEXT', text, id: msg.id });
@@ -490,8 +512,8 @@ export class GaozhiEditorProvider implements vscode.CustomTextEditorProvider {
             break;
           }
           case 'HISTORY_ACTION': {
-            const action = msg.action === 'redo' ? 'redo' : 'undo';
-            void vscode.commands.executeCommand(action).then(
+            if (msg.action !== 'undo' && msg.action !== 'redo') return;
+            void vscode.commands.executeCommand(msg.action).then(
               () => this.focusActiveEditor(),
               () => undefined
             );

@@ -3,7 +3,7 @@
  * 统计稿件指标：实际字数、含空白字数、400 字稿纸换算页数、实际使用行数。
  */
 
-import { layoutParagraph, normalizeGrid } from './layoutEngine';
+import { countParagraphLines, normalizeGrid } from './layoutEngine';
 import { parseDocument, parseParagraphRange } from './parser';
 import { computeMinimalEdit } from './textDiff';
 
@@ -23,16 +23,16 @@ export interface ManuscriptStats {
 }
 
 /**
- * JS 里 `\s` 等价的白名单（字符码点）。
+ * JS 里 `\s` 的字符码点，BOM 由计数循环直接跳过。
  * 原来是对每个 token 跑 /^[\s\u3000]+$/，140 万字要跑 140 万次正则；
- * 这里按码点直接判，结果与正则口径逐码点一致。
+ * 这里按码点直接判，常见汉字跳过集合查询。
  */
 const WHITESPACE_CODES = new Set([
-  0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x20, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff,
+  0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x20, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000,
 ]);
 
 function isWhitespaceCodePoint(cp: number): boolean {
-  return WHITESPACE_CODES.has(cp) || (cp >= 0x2000 && cp <= 0x200a);
+  return cp <= 0x3000 && (WHITESPACE_CODES.has(cp) || (cp >= 0x2000 && cp <= 0x200a));
 }
 
 /**
@@ -78,9 +78,6 @@ export function countChars(text: string): { effectiveChars: number; charsWithSpa
  */
 export class LineCounter {
   private text = '';
-  /** 调用方传入的原始版式参数（判断版式是否变了） */
-  private requestedCpl = Number.NaN;
-  private requestedLpp = Number.NaN;
   /** 规整后的版式 */
   private cpl = 20;
   private lpp = 20;
@@ -103,16 +100,16 @@ export class LineCounter {
     effectiveChars: number;
     charsWithSpaces: number;
   } {
-    const sameGrid =
-      Object.is(charsPerLine, this.requestedCpl) && Object.is(linesPerPage, this.requestedLpp);
-    if (this.starts.length > 0 && sameGrid) {
+    const grid = normalizeGrid(charsPerLine, linesPerPage);
+    this.lpp = grid.linesPerPage;
+    if (this.starts.length > 0 && this.cpl === grid.charsPerLine) {
       if (text === this.text) return this.result();
       const edit = computeMinimalEdit(this.text, text);
       if (edit && this.applyEdit(text, edit.start, edit.end, edit.start + edit.text.length)) {
         return this.result();
       }
     }
-    this.rebuild(text, charsPerLine, linesPerPage);
+    this.rebuild(text, grid.charsPerLine);
     return this.result();
   }
 
@@ -133,15 +130,14 @@ export class LineCounter {
   }
 
   /** 全量：解析全文，逐段只取行数（不保留行对象） */
-  private rebuild(text: string, charsPerLine: number, linesPerPage: number): void {
-    const grid = normalizeGrid(charsPerLine, linesPerPage);
+  private rebuild(text: string, charsPerLine: number): void {
     const paragraphs = parseDocument(text);
     const starts: number[] = [];
     const counts: number[] = [];
     let lines = 0;
     for (const para of paragraphs) {
       starts.push(para.rawLineStart);
-      const n = layoutParagraph(para, grid.charsPerLine, 0).length;
+      const n = countParagraphLines(para, charsPerLine);
       counts.push(n);
       lines += n;
     }
@@ -149,10 +145,7 @@ export class LineCounter {
     this.effectiveChars = chars.effectiveChars;
     this.charsWithSpaces = chars.charsWithSpaces;
     this.text = text;
-    this.requestedCpl = charsPerLine;
-    this.requestedLpp = linesPerPage;
-    this.cpl = grid.charsPerLine;
-    this.lpp = grid.linesPerPage;
+    this.cpl = charsPerLine;
     this.starts = starts;
     this.counts = counts;
     this.lines = lines;
@@ -204,7 +197,7 @@ export class LineCounter {
     let newSum = 0;
     for (const para of paras) {
       newStarts.push(para.rawLineStart);
-      const n = layoutParagraph(para, this.cpl, 0).length;
+      const n = countParagraphLines(para, this.cpl);
       newCounts.push(n);
       newSum += n;
     }

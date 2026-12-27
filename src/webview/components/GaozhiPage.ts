@@ -40,6 +40,13 @@ export interface SheetRenderOptions {
   changedParagraphs?: ReadonlySet<number>;
 }
 
+interface PageStamp {
+  page: DocumentLayoutResult['pages'][number];
+  content: string;
+  style: string;
+  highlightDialogue: boolean;
+}
+
 export class GaozhiSheetRenderer {
   private readonly viewport: HTMLElement;
   private activeCellEl: HTMLElement | null = null;
@@ -49,7 +56,7 @@ export class GaozhiSheetRenderer {
   private lastAnchor: CellCoordinates | null = null;
   private isMouseSelecting: boolean = false;
   private shells: HTMLDivElement[] = [];
-  private pageCache = new Map<number, { el: HTMLElement; sig: string }>();
+  private pageCache = new Map<number, { el: HTMLElement; stamp: PageStamp }>();
   private scrollBound = false;
   private lastLayout: DocumentLayoutResult | undefined;
   private lastConfig: GaozhiConfig | undefined;
@@ -181,7 +188,7 @@ export class GaozhiSheetRenderer {
   }
 
   /** 已渲染的页（查找高亮时遍历用） */
-  public entries(): Array<[number, { el: HTMLElement; sig: string }]> {
+  public entries(): Array<[number, { el: HTMLElement }]> {
     return [...this.pageCache.entries()];
   }
 
@@ -323,6 +330,7 @@ export class GaozhiSheetRenderer {
 
   /** 页面 DOM 被丢弃（回收或被新内容替换）时，把它里面的格子从「已标记」清单里摘掉，免得滚动时泄漏已脱离的节点 */
   private forgetMarks(root: HTMLElement): void {
+    if (this.activeCellEl && root.contains(this.activeCellEl)) this.activeCellEl = null;
     if (this.markedCells.length === 0) return;
     this.markedCells = this.markedCells.filter((el) => !root.contains(el));
   }
@@ -479,8 +487,15 @@ export class GaozhiSheetRenderer {
         // 边缘缓冲页本轮没有重新校验：内容已过期的直接丢掉（滚到时会按新内容重建），
         // 免得陈旧 DOM 被光标定位/查找当成真实页
         const page = layout.pages[index];
-        if (!page || entry.sig !== this.pageSignature(layout, page, index, config, this.lastFileName)) {
+        if (!page) {
           this.dropPage(index, entry);
+          continue;
+        }
+        const stamp = this.pageStamp(layout, page, config, entry.stamp);
+        if (entry.stamp.style !== stamp.style || entry.stamp.content !== stamp.content) {
+          this.dropPage(index, entry);
+        } else {
+          entry.stamp = stamp;
         }
       }
     }
@@ -501,9 +516,10 @@ export class GaozhiSheetRenderer {
     const page = layout?.pages[index];
     if (!layout || !config || !shell || !page) return false;
 
-    const sig = this.pageSignature(layout, page, index, config, this.lastFileName);
     const cached = this.pageCache.get(index);
-    if (cached && cached.sig === sig) {
+    const stamp = this.pageStamp(layout, page, config, cached?.stamp);
+    if (cached && cached.stamp.style === stamp.style && cached.stamp.content === stamp.content) {
+      cached.stamp = stamp;
       if (cached.el.parentElement !== shell) shell.replaceChildren(cached.el);
       return false;
     }
@@ -511,7 +527,7 @@ export class GaozhiSheetRenderer {
     // 被新内容替换掉的旧页：它里面标记过的格子要从清单里摘掉
     if (cached) this.forgetMarks(cached.el);
     shell.replaceChildren(el);
-    this.pageCache.set(index, { el, sig });
+    this.pageCache.set(index, { el, stamp });
     // 新建的页不带光标/选区类名：按 updateCursor 记下的状态补上（滚动/跳转建出的页没人会再调 updateCursor）
     this.markPage(index);
     return true;
@@ -563,30 +579,26 @@ export class GaozhiSheetRenderer {
     return pageEl;
   }
 
-  /** 页面内容指纹：只含内容与配置；光标/选区/文字偏移都不在内（铁律 2） */
-  private pageSignature(
+  /** 行对象复用时沿用其内容指纹，偏移加减时格子内容保持相同。 */
+  private pageStamp(
     layout: DocumentLayoutResult,
     page: DocumentLayoutResult['pages'][number],
-    index: number,
     config: GaozhiConfig,
-    fileName: string
-  ): string {
-    const content = pageContentKey(page, config.highlightDialogue);
-
-    const linesPerPage = Math.max(1, config.linesPerPage);
-    return [
-      config.writingMode,
-      // 字体影响标点是否借霞鹜字形（gaozhi-char--wk 类），必须参与缓存指纹，
-      // 否则切换字体后已渲染的页不会重建，标点字形不跟随。
-      config.bodyFont,
-      config.charsPerLine,
-      linesPerPage,
-      config.highlightDialogue ? 1 : 0,
-      fileName,
-      index,
-      layout.totalPages,
-      content,
-    ].join('|');
+    previous?: PageStamp
+  ): PageStamp {
+    const highlightDialogue = config.highlightDialogue;
+    const canReuse = previous?.highlightDialogue === highlightDialogue &&
+      (previous.page === page ||
+        (previous.page.lines.length === page.lines.length &&
+          page.lines.every((line, index) => line === previous.page.lines[index])));
+    const content = canReuse ? previous.content : pageContentKey(page, highlightDialogue);
+    const changed = this.lastOptions.changedParagraphs;
+    const diff = changed ? page.lines.map((line) => Number(changed.has(line.paragraphIndex))).join('') : '';
+    const style = JSON.stringify([
+      config.writingMode, config.bodyFont, config.charsPerLine, config.linesPerPage,
+      highlightDialogue, this.lastFileName, layout.totalPages, diff,
+    ]);
+    return { page, content, style, highlightDialogue };
   }
 
   private renderHalfBlock(

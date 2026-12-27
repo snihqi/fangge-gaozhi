@@ -14,6 +14,7 @@ import {
 import { DocumentLayoutResult, layoutDocument } from '../core/layoutEngine';
 import { IncrementalLayout } from '../core/incrementalLayout';
 import { EditPayload, EditSyncClient } from '../core/editSync';
+import { computeMinimalEdit, TextEditHint } from '../core/textDiff';
 import {
   buildCssVariables,
   DEFAULT_GAOZHI_CONFIG,
@@ -34,8 +35,6 @@ import { PageRect, pickViewAnchor, ViewAnchor } from '../core/viewAnchor';
 
 declare function acquireVsCodeApi(): {
   postMessage(msg: WebviewToHostMessage): void;
-  getState(): unknown;
-  setState(state: unknown): void;
 };
 
 /** 读取 provider 注入到页面的初始配置（避免首屏先用默认配色再"闪一下"） */
@@ -328,6 +327,11 @@ class GaozhiWebviewApp {
       this.handleHostMessage(event.data);
     });
 
+    // 用户点回稿纸（包括点回当前已激活的章节）时通知宿主重新同步原稿树选中项
+    window.addEventListener('focus', () => {
+      if (document.hasFocus()) this.vscode.postMessage({ type: 'EDITOR_FOCUSED' });
+    });
+
     this.vscode.postMessage({ type: 'READY' });
   }
 
@@ -476,7 +480,7 @@ class GaozhiWebviewApp {
           // 全文被宿主换掉：和 DOCUMENT_CHANGED 一样要折叠选区（铁律 9），且不能抢查找条的焦点
           this.selectionAnchorCoords = null;
           this.cursorRawOffset = Math.min(this.cursorRawOffset, this.text.length);
-          this.refreshLayout(!this.isFindBarFocused(), true);
+          this.refreshPreservingViewport(true);
           break;
         }
         // 在途期间本地又改了字：把累计改动一次发出
@@ -724,14 +728,16 @@ class GaozhiWebviewApp {
   ): void {
     const started = performance.now();
     this.statsPanel?.close();
+    const edit = computeMinimalEdit(this.text, newText);
+    const hint = edit ? { previous: this.text, edit } : undefined;
     this.text = newText;
     this.cursorRawOffset = newCursorOffset;
     // 程序化改字（替换、整理等）必须折叠选区：否则锚点还停在点击处，
     // 光标每次跳到下一处匹配，就会画出一段"跟着走"的选区虚线框
     this.selectionAnchorCoords = null;
-    this.refreshLayout(focusInput, true);
+    this.refreshLayout(focusInput, true, hint);
     // 有在途请求时 localEdited 返回 null：等结果回来再把累计改动一次发出
-    this.postEdit(this.sync.localEdited(this.text));
+    this.postEdit(this.sync.localEdited(this.text, hint));
     gaozhiPerf.record('keystroke', performance.now() - started);
   }
 
@@ -791,16 +797,29 @@ class GaozhiWebviewApp {
     this.revealCursorAndFocus();
   }
 
-  private refreshLayout(focusInput: boolean, recomputeCoordsFromOffset: boolean = false): void {
-    // 增量排版：只重排改动的段落；文本与版式都没变时直接返回上次结果。
-    // 注意它会原地修改上一次的布局对象——这里与 GaozhiPage 都只持有最新一次的结果。
+  private refreshLayout(
+    focusInput: boolean,
+    recomputeCoordsFromOffset: boolean = false,
+    hint?: TextEditHint
+  ): void {
+    const oldLines = this.layout.pages[0]?.lines;
+    const gridChanged = oldLines?.length !== this.config.linesPerPage ||
+      oldLines[0]?.cells.length !== this.config.charsPerLine;
+    const anchorOffset = gridChanged && this.selectionAnchorCoords
+      ? gridCoordsToRawOffset(this.layout, this.selectionAnchorCoords)
+      : undefined;
+    // 增量排版只重排改动段落。布局里的旧行可能原地移动，只保留最新结果。
     this.layout = this.layoutEngine.update(
       this.text,
       this.config.charsPerLine,
-      this.config.linesPerPage
+      this.config.linesPerPage,
+      hint
     );
-    if (recomputeCoordsFromOffset) {
+    if (gridChanged || recomputeCoordsFromOffset) {
       this.cursorCoords = rawOffsetToGridCoords(this.layout, this.cursorRawOffset);
+    }
+    if (anchorOffset !== undefined) {
+      this.selectionAnchorCoords = rawOffsetToGridCoords(this.layout, anchorOffset);
     }
 
     this.sheetRenderer.render(

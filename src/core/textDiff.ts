@@ -9,6 +9,12 @@ export interface MinimalTextEdit {
   text: string;
 }
 
+/** 已经为同一对文本算过的差分，可供布局与消息同步复用。 */
+export interface TextEditHint {
+  previous: string;
+  edit: MinimalTextEdit;
+}
+
 function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
 }

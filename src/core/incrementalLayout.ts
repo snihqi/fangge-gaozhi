@@ -14,9 +14,6 @@
  *   3. 之后的段落不重建对象，原地平移：字符偏移 +delta、段号 +paraDelta、行号 +lineDelta；
  *   4. 重新分页（paginate），末页空白行按新的全文长度重补。
  *
- * 结果与 layoutDocument(text, …) 完全相同（字段、数值、结构），由
- * test/core/incrementalLayout.test.ts 对照 54 份基线与 v1.0.2 参照实现的随机编辑逐字节验证。
- *
  * ⚠️ 原地平移意味着：update() 会修改上一次返回的布局里的对象。
  *    调用方只能持有「最新一次」的结果，不要把旧布局留着做比较。
  */
@@ -31,9 +28,7 @@ import {
   paginate,
   placeLine,
 } from './layoutEngine';
-import { computeMinimalEdit } from './textDiff';
-
-export type IncrementalLayoutMode = 'cached' | 'full' | 'incremental';
+import { computeMinimalEdit, TextEditHint } from './textDiff';
 
 export class IncrementalLayout {
   private text = '';
@@ -48,18 +43,19 @@ export class IncrementalLayout {
   private paraLines: GaozhiLine[][] = [];
   private result: DocumentLayoutResult | undefined;
 
-  /** 最近一次 update 走的路径（测试与基准用） */
-  public lastMode: IncrementalLayoutMode = 'full';
-
-  public update(text: string, charsPerLine: number, linesPerPage: number): DocumentLayoutResult {
+  public update(
+    text: string,
+    charsPerLine: number,
+    linesPerPage: number,
+    hint?: TextEditHint
+  ): DocumentLayoutResult {
     const sameGrid =
       Object.is(charsPerLine, this.requestedCpl) && Object.is(linesPerPage, this.requestedLpp);
     if (this.result && sameGrid) {
       if (text === this.text) {
-        this.lastMode = 'cached';
         return this.result;
       }
-      const edit = computeMinimalEdit(this.text, text);
+      const edit = hint?.previous === this.text ? hint.edit : computeMinimalEdit(this.text, text);
       if (edit) {
         const done = this.applyEdit(text, edit.start, edit.end, edit.start + edit.text.length);
         if (done) return done;
@@ -90,7 +86,6 @@ export class IncrementalLayout {
     this.paragraphs = result.paragraphs;
     this.paraLines = paraLines;
     this.result = result;
-    this.lastMode = 'full';
     return result;
   }
 
@@ -185,7 +180,6 @@ export class IncrementalLayout {
       totalPages: pages.length,
       paragraphs: this.paragraphs,
     };
-    this.lastMode = 'incremental';
     return this.result;
   }
 

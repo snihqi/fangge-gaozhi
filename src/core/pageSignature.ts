@@ -11,11 +11,10 @@ export function pageContentKey(page: GaozhiPageLayout, withDialogue: boolean): s
   let content = '';
   for (const line of page.lines) {
     for (const cell of line.cells) {
-      content += cell.token ? cell.token.char : '\u0000';
-      // 对话高亮按「段内引号深度」算，一个段落可以跨页：
-      // 上一页删掉开引号后，本页文字没变、isDialogue 却变了，所以必须进指纹，否则本页高亮过期
+      // 区分空格子与原稿里实际存在的 NUL 字符。
+      content += cell.token ? `1${cell.token.char}` : '0';
       if (withDialogue && cell.token?.isDialogue) content += '\u0001';
-      for (const h of cell.hangingTokens) content += h.char;
+      for (const hanging of cell.hangingTokens) content += hanging.char;
       content += ',';
     }
     content += ';';

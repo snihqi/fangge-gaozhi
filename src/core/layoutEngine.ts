@@ -127,8 +127,44 @@ export function layoutParagraph(
   }
 
   const lines: Omit<GaozhiLine, 'pageIndex' | 'lineIndexInPage'>[] = [];
+  visitParagraphLines(tokens, charsPerLine, (start, take, hangCount) => {
+    const end = start + take + hangCount;
+    const cells: GaozhiCell[] = [];
+    for (let c = 0; c < charsPerLine; c++) {
+      const tok = c < take ? tokens[start + c] : null;
+      cells.push({
+        cellIndex: c,
+        token: tok,
+        hangingTokens: [],
+        targetRawOffset: tok ? tok.rawStart : rawLineEnd,
+      });
+    }
+    if (hangCount === 1) cells[take - 1].hangingTokens.push(tokens[end - 1]);
+
+    lines.push({
+      globalLineIndex: startingGlobalLineIndex + lines.length,
+      paragraphIndex,
+      isParagraphEnd: end === tokens.length,
+      lineStartRawOffset: tokens[start].rawStart,
+      lineEndRawOffset: tokens[end - 1].rawEnd,
+      cells,
+    });
+  });
+  return lines;
+}
+
+/** 计数和渲染共用避头尾规则，计数时只遍历换行位置。 */
+export function countParagraphLines(paragraph: ParsedParagraph, charsPerLine: number): number {
+  return Math.max(1, visitParagraphLines(paragraph.tokens, charsPerLine));
+}
+
+function visitParagraphLines(
+  tokens: readonly GridCellToken[],
+  charsPerLine: number,
+  visit?: (start: number, take: number, hangCount: number) => void
+): number {
   let tokenIdx = 0;
-  let currentGlobalLine = startingGlobalLineIndex;
+  let lines = 0;
 
   while (tokenIdx < tokens.length) {
     let take = Math.min(charsPerLine, tokens.length - tokenIdx);
@@ -160,46 +196,10 @@ export function layoutParagraph(
       }
     }
 
-    const lineTokens = tokens.slice(tokenIdx, tokenIdx + take);
-    tokenIdx += lineTokens.length;
-
-    const cells: GaozhiCell[] = [];
-    for (let c = 0; c < charsPerLine; c++) {
-      const tok = lineTokens[c] ?? null;
-      cells.push({
-        cellIndex: c,
-        token: tok,
-        hangingTokens: [],
-        targetRawOffset: tok ? tok.rawStart : rawLineEnd,
-      });
-    }
-
-    // 单个行首禁则标点悬挂到格外（不占格、不挤压末字）
-    if (hangCount === 1 && tokenIdx < tokens.length) {
-      cells[charsPerLine - 1].hangingTokens.push(tokens[tokenIdx]);
-      tokenIdx++;
-    }
-
-    const firstToken = lineTokens[0];
-    const lastCellWithToken = cells[lineTokens.length - 1];
-    const lastHanging =
-      lastCellWithToken.hangingTokens[lastCellWithToken.hangingTokens.length - 1];
-    const lineEndOffset = lastHanging
-      ? lastHanging.rawEnd
-      : lastCellWithToken.token
-        ? lastCellWithToken.token.rawEnd
-        : rawLineEnd;
-
-    lines.push({
-      globalLineIndex: currentGlobalLine++,
-      paragraphIndex,
-      isParagraphEnd: tokenIdx >= tokens.length,
-      lineStartRawOffset: firstToken ? firstToken.rawStart : rawLineStart,
-      lineEndRawOffset: lineEndOffset,
-      cells,
-    });
+    visit?.(tokenIdx, take, hangCount);
+    tokenIdx += take + hangCount;
+    lines++;
   }
-
   return lines;
 }
 

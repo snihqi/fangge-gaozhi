@@ -14,7 +14,7 @@
  * 外部改动（整理、撤销、别处编辑）仍走 DOCUMENT_CHANGED 全文，不在按键路径上。
  */
 
-import { computeMinimalEdit } from './textDiff';
+import { computeMinimalEdit, TextEditHint } from './textDiff';
 
 /** 相对宿主文本的一次替换（LF 坐标，半开区间 [start, end)） */
 export interface EditPayload {
@@ -61,14 +61,6 @@ export class EditSyncClient {
   private pendingId = 0;
   private nextId = 1;
 
-  public get currentVersion(): number {
-    return this.version;
-  }
-
-  public get hasPending(): boolean {
-    return this.pending !== null;
-  }
-
   /** INIT_DOCUMENT */
   public init(text: string, version: number): void {
     this.hostText = text;
@@ -77,9 +69,9 @@ export class EditSyncClient {
   }
 
   /** 本地改了字之后调用；没有在途请求且确有差异时，返回要发给宿主的编辑 */
-  public localEdited(localText: string): EditPayload | null {
+  public localEdited(localText: string, hint?: TextEditHint): EditPayload | null {
     if (this.pending !== null) return null;
-    const edit = computeMinimalEdit(this.hostText, localText);
+    const edit = hint?.previous === this.hostText ? hint.edit : computeMinimalEdit(this.hostText, localText);
     if (!edit) return null;
     this.pending = localText;
     this.pendingId = this.nextId++;

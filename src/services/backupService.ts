@@ -59,7 +59,12 @@ function normalizeEol(text: string): string {
  */
 export function matchesSavedFile(filePath: string, text: string): boolean {
   try {
-    return normalizeEol(fs.readFileSync(filePath, 'utf-8')) === normalizeEol(text);
+    const saved = fs.readFileSync(filePath, 'utf-8');
+    if (saved === text) return true;
+    const normalizedSaved = normalizeEol(saved);
+    const normalizedText = normalizeEol(text);
+    return normalizedSaved === normalizedText ||
+      (normalizedSaved.startsWith('\uFEFF') && normalizedSaved.slice(1) === normalizedText);
   } catch {
     return false;
   }
@@ -67,11 +72,23 @@ export function matchesSavedFile(filePath: string, text: string): boolean {
 
 function writeFileAtomic(filePath: string, content: string): void {
   const tmp = `${filePath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, content, 'utf-8');
-  fs.renameSync(tmp, filePath);
+  try {
+    fs.writeFileSync(tmp, content, 'utf-8');
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // 保留原始写入错误。
+    }
+    throw err;
+  }
 }
 
 export class BackupStore {
+  // 恢复后的首次自动备份不能在同一间隔内覆盖恢复前暂存的稿件。
+  private readonly protectedLatest = new Set<string>();
+
   constructor(private readonly rootDir: string) {}
 
   public static keyFor(sourceUri: string): string {
@@ -92,26 +109,31 @@ export class BackupStore {
     const dir = this.dirFor(key);
     fs.mkdirSync(dir, { recursive: true });
 
-    const snapshots = this.listSnapshotsByKey(key);
-    const latest = snapshots[0];
-    if (latest && normalizeEol(this.readSnapshot(latest)) === normalizeEol(text)) {
-      return false;
+    const names = this.snapshotNames(dir);
+    const latest = names[0];
+    if (latest) {
+      const previous = fs.readFileSync(path.join(dir, latest), 'utf-8');
+      if (previous === text || normalizeEol(previous) === normalizeEol(text)) {
+        if (options.forceNewSnapshot) this.protectedLatest.add(key);
+        return false;
+      }
     }
 
+    const latestTime = latest ? Number(latest.slice(0, -4)) : undefined;
     const reuseLatest =
-      latest !== undefined &&
-      !options.forceNewSnapshot &&
-      now - latest.createdAt < options.snapshotIntervalMs;
-    let createdAt = reuseLatest ? latest.createdAt : now;
-    if (!reuseLatest && latest && createdAt <= latest.createdAt) createdAt = latest.createdAt + 1;
+      latestTime !== undefined && !options.forceNewSnapshot && !this.protectedLatest.has(key) &&
+      now - latestTime < options.snapshotIntervalMs;
+    const createdAt = latestTime === undefined ? now : reuseLatest ? latestTime : Math.max(now, latestTime + 1);
     writeFileAtomic(path.join(dir, `${String(createdAt).padStart(13, '0')}.txt`), text);
 
+    if (options.forceNewSnapshot) this.protectedLatest.add(key);
+    else this.protectedLatest.delete(key);
     const meta: BackupMeta = { sourceUri, displayName, updatedAt: now };
     writeFileAtomic(path.join(dir, 'meta.json'), JSON.stringify(meta));
 
     const keep = Math.max(1, Math.floor(options.maxSnapshots));
-    for (const old of this.listSnapshotsByKey(key).slice(keep)) {
-      fs.rmSync(old.filePath, { force: true });
+    for (const name of names.slice(reuseLatest ? keep : keep - 1)) {
+      fs.rmSync(path.join(dir, name), { force: true });
     }
     return true;
   }
@@ -123,19 +145,37 @@ export class BackupStore {
 
   public listSnapshotsByKey(key: string): BackupSnapshot[] {
     const dir = this.dirFor(key);
-    if (!fs.existsSync(dir)) return [];
     const result: BackupSnapshot[] = [];
-    for (const name of fs.readdirSync(dir)) {
-      const m = SNAPSHOT_RE.exec(name);
-      if (!m) continue;
+    for (const name of this.snapshotNames(dir)) {
       const filePath = path.join(dir, name);
       try {
-        result.push({ key, filePath, createdAt: Number(m[1]), updatedAt: fs.statSync(filePath).mtimeMs });
+        result.push({
+          key,
+          filePath,
+          createdAt: Number(name.slice(0, -4)),
+          updatedAt: fs.statSync(filePath).mtimeMs,
+        });
       } catch {
-        // 削除と競合した場合は無視
+        // 删除或迁移时已不存在的版本可以跳过。
       }
     }
-    return result.sort((a, b) => b.createdAt - a.createdAt);
+    return result;
+  }
+
+  private snapshotNames(dir: string): string[] {
+    try {
+      return fs.readdirSync(dir).filter((name) => SNAPSHOT_RE.test(name)).sort().reverse();
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw err;
+    }
+  }
+
+  public readSnapshotVersion(key: string, version: string): string {
+    if (!/^[a-f0-9]{32}$/.test(key) || !/^\d{13}$/.test(version)) {
+      throw new Error('备份版本无效。');
+    }
+    return fs.readFileSync(path.join(this.dirFor(key), `${version}.txt`), 'utf-8');
   }
 
   /** バックアップが存在する全ファイルを、最終更新の新しい順に返す */
@@ -190,6 +230,7 @@ export class BackupStore {
     interface Candidate {
       dir: string;
       sameName: boolean;
+      updatedAt: number;
     }
     const candidates: Candidate[] = [];
     for (const dirent of fs.readdirSync(this.rootDir, { withFileTypes: true })) {
@@ -225,37 +266,18 @@ export class BackupStore {
         contentMatch = false;
       }
       if (!contentMatch) continue;
-      candidates.push({ dir, sameName: meta.displayName === displayName });
+      candidates.push({
+        dir,
+        sameName: meta.displayName === displayName,
+        updatedAt: Number(meta.updatedAt) || 0,
+      });
     }
     if (candidates.length === 0) return false;
 
     // 多个候选时同名优先，其次取 meta 更新较晚的（通常只有唯一正文匹配）
-    candidates.sort((a, b) => {
-      if (a.sameName !== b.sameName) return a.sameName ? -1 : 1;
-      try {
-        const ua = Number(JSON.parse(fs.readFileSync(path.join(a.dir, 'meta.json'), 'utf-8')).updatedAt) || 0;
-        const ub = Number(JSON.parse(fs.readFileSync(path.join(b.dir, 'meta.json'), 'utf-8')).updatedAt) || 0;
-        return ub - ua;
-      } catch {
-        return 0;
-      }
-    });
+    candidates.sort((a, b) => Number(b.sameName) - Number(a.sameName) || b.updatedAt - a.updatedAt);
     const chosen = candidates[0];
-    try {
-      if (fs.existsSync(targetDir)) {
-        if (this.dirHasSnapshots(targetDir)) return false;
-        fs.rmSync(targetDir, { recursive: true, force: true });
-      }
-      fs.mkdirSync(this.rootDir, { recursive: true });
-      fs.renameSync(chosen.dir, targetDir);
-      writeFileAtomic(
-        path.join(targetDir, 'meta.json'),
-        JSON.stringify({ sourceUri, displayName, updatedAt: Date.now() } satisfies BackupMeta)
-      );
-      return true;
-    } catch {
-      return false;
-    }
+    return this.moveSnapshots(chosen.dir, sourceUri, displayName);
   }
 
   /** 重命名/移动稿件（已知旧 URI → 新 URI）时，把旧键下的整组自动备份迁到新键下；目标已有备份则不合并 */
@@ -263,18 +285,31 @@ export class BackupStore {
     if (oldUri === newUri) return false;
     const oldDir = this.dirFor(BackupStore.keyFor(oldUri));
     if (!fs.existsSync(oldDir) || !this.dirHasSnapshots(oldDir)) return false;
-    const targetDir = this.dirFor(BackupStore.keyFor(newUri));
+    return this.moveSnapshots(oldDir, newUri, displayName);
+  }
+
+  private moveSnapshots(oldDir: string, sourceUri: string, displayName: string): boolean {
+    const key = BackupStore.keyFor(sourceUri);
+    const targetDir = this.dirFor(key);
     try {
       if (fs.existsSync(targetDir)) {
-        if (this.dirHasSnapshots(targetDir)) return false;
-        fs.rmSync(targetDir, { recursive: true, force: true });
+        // 只清理上次遗留的元数据，读取失败或存在其他文件时保留整个目录。
+        if (fs.readdirSync(targetDir).some((name) => name !== 'meta.json')) return false;
+        fs.rmSync(path.join(targetDir, 'meta.json'), { force: true });
+        fs.rmdirSync(targetDir);
       }
-      fs.mkdirSync(this.rootDir, { recursive: true });
       fs.renameSync(oldDir, targetDir);
-      writeFileAtomic(
-        path.join(targetDir, 'meta.json'),
-        JSON.stringify({ sourceUri: newUri, displayName, updatedAt: Date.now() } satisfies BackupMeta)
-      );
+      try {
+        writeFileAtomic(
+          path.join(targetDir, 'meta.json'),
+          JSON.stringify({ sourceUri, displayName, updatedAt: Date.now() } satisfies BackupMeta)
+        );
+      } catch {
+        // 元数据仍指向旧 URI，恢复旧键以便继续查找原有备份。
+        fs.renameSync(targetDir, oldDir);
+        return false;
+      }
+      if (this.protectedLatest.delete(path.basename(oldDir))) this.protectedLatest.add(key);
       return true;
     } catch {
       return false;

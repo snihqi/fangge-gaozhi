@@ -14,11 +14,12 @@ export class StatusBarCounterProvider implements vscode.Disposable {
   private lastDims = { charsPerLine: 20, linesPerPage: 20 };
   private lastStats: ReturnType<typeof countManuscript> | undefined;
   private docUri = '';
+  private document: vscode.TextDocument | undefined;
+  private documentVersion = -1;
   private currentPage = 0;
   private totalPages = 0;
   /** 复用同一个计数器：停手后重算只重排改动的段落（140 万字 1243ms → 十毫秒级） */
   private counter = new LineCounter();
-
 
   constructor() {
     this.statusBarItem = vscode.window.createStatusBarItem(
@@ -42,6 +43,8 @@ export class StatusBarCounterProvider implements vscode.Disposable {
   /** 隐藏/切换文档时清空文档派生状态，避免延迟消息拿旧数据重新点亮状态栏 */
   private clearDocumentState(): void {
     this.docUri = '';
+    this.document = undefined;
+    this.documentVersion = -1;
     this.lastText = '';
     this.lastStats = undefined;
     this.selectionChars = null;
@@ -68,23 +71,32 @@ export class StatusBarCounterProvider implements vscode.Disposable {
       return;
     }
 
-    const uri = document.uri.toString();
-    if (uri !== this.docUri) {
-      this.docUri = uri;
-      this.currentPage = 0;
-      this.totalPages = 0;
+    const sameDocument = document === this.document;
+    const textChanged = !sameDocument || document.version !== this.documentVersion;
+    const gridChanged = this.lastDims.charsPerLine !== charsPerLine ||
+      this.lastDims.linesPerPage !== linesPerPage;
+    if (!textChanged && !gridChanged) return;
+    if (!sameDocument) {
+      this.clearDocumentState();
+      this.document = document;
+      this.docUri = document.uri.toString();
     }
     this.lastDims = { charsPerLine, linesPerPage };
-    this.lastText = document.getText();
-    this.lastStats = undefined; // 文本/版式变了，统计作废
-    this.selectionChars = null;
+    if (textChanged) {
+      this.lastText = document.getText();
+      this.documentVersion = document.version;
+      this.selectionChars = null;
+    }
+    this.lastStats = undefined;
     this.render();
   }
 
   /** 选中文字时更新字数；带 docUri 时只接受当前状态栏所属稿件，防止延迟消息串稿 */
   public setSelectionChars(chars: number | null, docUri?: string): void {
     if (docUri !== undefined && docUri !== this.docUri) return;
-    this.selectionChars = chars && chars > 0 ? chars : null;
+    const selected = chars && chars > 0 ? chars : null;
+    if (selected === this.selectionChars) return;
+    this.selectionChars = selected;
     this.render();
   }
 
